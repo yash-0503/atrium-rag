@@ -39,7 +39,10 @@ single place that catches the exception, serves the vector ranking
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import threading
+import time
 from typing import Any, Optional, Protocol
 
 from atrium.config import env_bool, env_int, env_str
@@ -59,6 +62,14 @@ DEFAULT_RERANK_MODEL = "BAAI/bge-reranker-base"
 # reranker starts getting too many obvious non-matches, and the cost
 # grows linearly with N candidates.
 DEFAULT_RERANK_INPUT_TOP_N = 50
+
+# How long to wait before retrying a model load that failed. The model
+# is downloaded on first use, so the one genuinely transient failure
+# (a flaky network to the model hub) should recover on its own rather
+# than need a restart. The retry is bounded to one attempt per window
+# whatever the request rate, so it cannot become a request-rate model
+# download.
+DEFAULT_LOAD_RETRY_SECONDS = 300
 
 
 class RerankCandidate:
@@ -121,10 +132,13 @@ class LocalBgeReranker:
 
     First call to `rerank()` loads the model. Loading time is ~5-30s
     on a typical CPU box (model download + JIT), so we lazy-load and
-    cache. Subsequent calls reuse the loaded model. The CrossEncoder
-    class from sentence-transformers is thread-safe for inference
-    (it batches the inputs internally), so this adapter is safe to
-    share across FastAPI request threads.
+    cache. The CrossEncoder class from sentence-transformers is
+    thread-safe for inference (it batches the inputs internally), so
+    this adapter is safe to share across FastAPI request threads.
+
+    The adapter itself is cached for the life of the process — see
+    `get_cached_reranker`. One instance, one model, one copy of the
+    weights in memory, however many requests are in flight.
 
     Score normalization: CrossEncoder returns logits (unbounded). We
     squash them to [0, 1] with a sigmoid so the returned `score` is
@@ -159,24 +173,86 @@ class LocalBgeReranker:
         self.max_length = max_length
         self._model = None
         self._load_error: Optional[Exception] = None
+        # When the last load failure happened, and how long to wait
+        # before trying again. See `_load_error_is_stale`. `None` means
+        # "no failure this adapter remembers" — the error was set from
+        # outside, so it is raised as-is.
+        self._load_error_at: Optional[float] = None
+        self._load_retry_seconds = env_int(
+            "RERANK_LOAD_RETRY_SECONDS", DEFAULT_LOAD_RETRY_SECONDS,
+        )
+        # Guards the one-time model construction. The adapter is shared
+        # across request threads (there is one per process — see
+        # `get_cached_reranker`), and without this lock two concurrent
+        # first requests would each build a CrossEncoder and keep one
+        # of the two alive: two copies of a ~600MB model.
+        self._load_lock = threading.Lock()
+
+    def _load_error_is_stale(self) -> bool:
+        """True when the last load failure is old enough to retry.
+
+        Two kinds of failure, and they deserve different treatment:
+
+        * **Deterministic** — the `rerank` extra is not installed, the
+          model name is wrong, there is no disk space. Retrying gives
+          the same answer, so the failure is remembered and the
+          request falls back to the vector ranking immediately.
+        * **Transient** — the model download hit a flaky network or a
+          proxy blip. This one is worth another attempt, but not on
+          every request: that is how one failure becomes a
+          request-rate model download.
+
+        So the failure is remembered, and retried once the cooldown
+        has passed. At most one attempt per window, whatever the
+        request rate: the load runs under `_load_lock`, so concurrent
+        requests queue behind it rather than each starting a download.
+
+        An error with no timestamp was not raised by a load this
+        adapter remembers, so it is treated as fresh and raised
+        as-is — the caller gets the failure, not a download attempt.
+        """
+        if self._load_error_at is None:
+            return False
+        return (time.monotonic() - self._load_error_at) >= self._load_retry_seconds
 
     def _ensure_loaded(self):
         if self._model is not None:
             return
-        if self._load_error is not None:
-            raise self._load_error
-        try:
-            from sentence_transformers import CrossEncoder
-            log.info("Loading rerank model %s on %s...", self.model_name, self.device)
-            self._model = CrossEncoder(
-                self.model_name,
-                max_length=self.max_length,
-                device=self.device,
-            )
-            log.info("Rerank model loaded")
-        except Exception as exc:
-            self._load_error = exc
-            raise
+        with self._load_lock:
+            # Re-check under the lock: another thread may have loaded
+            # the model while this one waited.
+            if self._model is not None:
+                return
+            if self._load_error is not None:
+                if not self._load_error_is_stale():
+                    raise self._load_error
+                log.info("Retrying rerank model load %s (last attempt failed "
+                         "%ds ago)", self.model_name,
+                         int(time.monotonic() - self._load_error_at))
+                self._load_error = None
+            try:
+                from sentence_transformers import CrossEncoder
+                log.info("Loading rerank model %s on %s...", self.model_name, self.device)
+                self._model = CrossEncoder(
+                    self.model_name,
+                    max_length=self.max_length,
+                    device=self.device,
+                )
+                log.info("Rerank model loaded")
+            except Exception as exc:
+                self._load_error = exc
+                self._load_error_at = time.monotonic()
+                # The search still succeeds — it falls back to the
+                # vector ranking and reports `rerank: false`. The
+                # failure is retried after the cooldown, because the
+                # one genuinely transient cause (the model download)
+                # should not need a restart to recover from.
+                log.warning("Rerank model %s failed to load (%s: %s); "
+                            "serving the vector ranking until the next "
+                            "retry in %ds",
+                            self.model_name, type(exc).__name__, exc,
+                            self._load_retry_seconds)
+                raise
 
     def rerank(self, query: str, candidates: list[RerankCandidate],
                 top_k: int) -> list[RerankCandidate]:
@@ -243,8 +319,10 @@ class LocalBgeReranker:
         ]
 
     def health(self) -> bool:
-        if self._load_error is not None:
-            return False
+        # No short-circuit on a remembered failure: `_ensure_loaded`
+        # raises it while it is fresh and retries the load once the
+        # cooldown has passed, so this reports the state as it is
+        # now, not as it was when the load first failed.
         try:
             self._ensure_loaded()
             return True
@@ -288,27 +366,56 @@ class FlashRankReranker:
         self.log_level = log_level
         self._ranker: Optional[Any] = None
         self._load_error: Optional[Exception] = None
+        # Same reason as `LocalBgeReranker._load_lock`: one adapter is
+        # shared by every request thread, so the one-time session
+        # construction must not run twice.
+        self._load_lock = threading.Lock()
+        # Same cooldown as the BGE adapter: the FlashRank model is
+        # downloaded too, so its failure can be transient as well.
+        self._load_error_at: Optional[float] = None
+        self._load_retry_seconds = env_int(
+            "RERANK_LOAD_RETRY_SECONDS", DEFAULT_LOAD_RETRY_SECONDS,
+        )
+
+    def _load_error_is_stale(self) -> bool:
+        """True when the last load failure is old enough to retry — see
+        `LocalBgeReranker._load_error_is_stale`.
+        """
+        if self._load_error_at is None:
+            return False
+        return (time.monotonic() - self._load_error_at) >= self._load_retry_seconds
 
     def _ensure_loaded(self):
         if self._ranker is not None:
             return
-        if self._load_error is not None:
-            raise self._load_error
-        try:
-            from flashrank import Ranker
-            log.info("Loading FlashRank reranker %s into %s ...",
-                     self.model_name, self.cache_dir)
-            self._ranker = Ranker(
-                model_name=self.model_name,
-                cache_dir=self.cache_dir,
-                max_length=self.max_length,
-                log_level=self.log_level,
-            )
-        except Exception as exc:
-            self._load_error = exc
-            log.warning("FlashRank model load failed (%s: %s)",
-                        type(exc).__name__, exc)
-            raise
+        with self._load_lock:
+            if self._ranker is not None:
+                return
+            if self._load_error is not None:
+                if not self._load_error_is_stale():
+                    raise self._load_error
+                log.info("Retrying FlashRank model load %s (last attempt "
+                         "failed %ds ago)", self.model_name,
+                         int(time.monotonic() - self._load_error_at))
+                self._load_error = None
+            try:
+                from flashrank import Ranker
+                log.info("Loading FlashRank reranker %s into %s ...",
+                         self.model_name, self.cache_dir)
+                self._ranker = Ranker(
+                    model_name=self.model_name,
+                    cache_dir=self.cache_dir,
+                    max_length=self.max_length,
+                    log_level=self.log_level,
+                )
+            except Exception as exc:
+                self._load_error = exc
+                self._load_error_at = time.monotonic()
+                log.warning("FlashRank model load failed (%s: %s); "
+                            "serving the vector ranking until the next "
+                            "retry in %ds",
+                            type(exc).__name__, exc, self._load_retry_seconds)
+                raise
 
     def rerank(self, query: str, candidates: list[RerankCandidate],
                 top_k: int) -> list[RerankCandidate]:
@@ -367,8 +474,10 @@ class FlashRankReranker:
         return out
 
     def health(self) -> bool:
-        if self._load_error is not None:
-            return False
+        # No short-circuit on a remembered failure: `_ensure_loaded`
+        # raises it while it is fresh and retries the load once the
+        # cooldown has passed, so this reports the state as it is
+        # now, not as it was when the load first failed.
         try:
             self._ensure_loaded()
             return True
@@ -591,3 +700,97 @@ def build_reranker(force: bool = False) -> Optional[RerankerAdapter]:
         log.info("LocalBgeReranker not available (%s: %s); reranker disabled",
                  type(exc).__name__, exc)
         return None
+
+
+# ---------------------------------------------------------------------------
+# Process-wide singleton
+# ---------------------------------------------------------------------------
+#
+# A cross-encoder is expensive to hold and expensive to build:
+# bge-reranker-base is 568M params and takes 5-30s to load cold, and
+# the weights stay resident for the life of the process once loaded.
+#
+# The request path used to call `build_reranker(force=True)` *inside*
+# the search handler, so every request built a fresh adapter whose
+# model was still `None` — the cross-encoder was re-instantiated and
+# re-loaded per request. Under concurrency, N in-flight requests held
+# N copies of a ~600MB-1.5GB model: the OOM was caused by the very
+# code that then hid the failure (the adapters used to swallow it and
+# report a successful rerank).
+#
+# So: one adapter per configuration per process, built on first use
+# under a lock.
+
+_reranker_cache: dict = {}
+_reranker_cache_lock = threading.Lock()
+
+
+def _reranker_config_key() -> tuple:
+    """The configuration that decides *which* adapter this process uses.
+
+    Two calls with the same key must share one adapter; changing any of
+    these settings must produce a new one (a different model, a
+    different device, a different API key). The Cohere API key is
+    hashed rather than kept, so the secret does not sit in a dict key.
+    """
+    api_key = env_str("COHERE_API_KEY")
+    return (
+        env_str("RERANK_BACKEND").lower().strip(),
+        env_str("RERANK_PROVIDER").lower().strip(),
+        env_str("RERANK_MODEL"),
+        env_str("RERANK_DEVICE"),
+        env_str("FLASHRANK_CACHE_DIR"),
+        env_int("RERANK_MAX_LENGTH"),
+        hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16] if api_key else "",
+    )
+
+
+def get_cached_reranker(force: bool = False) -> Optional[RerankerAdapter]:
+    """The process-wide reranker, built on first use.
+
+    Returns the same adapter for every call with the same
+    configuration, so the model is constructed and loaded exactly
+    once per process instead of once per request. The adapter is
+    thread-safe (the cross-encoder batches internally, and the lazy
+    load is guarded by a lock), so one instance serves every request
+    thread.
+
+    `force` keeps the meaning `build_reranker` gives it: it bypasses
+    the `RERANK_ENABLED` gate when deciding whether a *new* adapter
+    may be created. It does not select a different adapter — once one
+    exists for this configuration it is reused. (The API always asks
+    with `force=True` and only when it wants a reranker at all; the
+    CLI asks with `force=False` in its own process.)
+
+    A factory failure is NOT cached: `build_reranker` returns None
+    when the backend cannot be built (no API key, missing optional
+    dependency), and the next request tries again, so a transient
+    problem does not disable reranking for the life of the process.
+
+    A *model load* failure is a different thing: it happens inside
+    the adapter, which caches it and does not retry. That is
+    deliberate — a broken model is a configuration problem, and
+    retrying it per request is what turned one failure into a
+    request-rate model download. The search still succeeds and reports
+    `rerank: false`.
+    """
+    key = _reranker_config_key()
+    with _reranker_cache_lock:
+        adapter = _reranker_cache.get(key)
+        if adapter is None:
+            adapter = build_reranker(force=force)
+            if adapter is not None:
+                _reranker_cache[key] = adapter
+        return adapter
+
+
+def reset_reranker_cache() -> None:
+    """Drop the cached adapters. The next request rebuilds.
+
+    Used by the test suite (the cache is process-wide state that must
+    not leak between tests) and available to an operator whose
+    configuration changed and who wants the new model without a
+    restart.
+    """
+    with _reranker_cache_lock:
+        _reranker_cache.clear()
