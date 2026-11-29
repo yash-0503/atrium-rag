@@ -155,3 +155,19 @@ def pytest_configure(config):
 def _no_op_register_vector():
     with patch("atrium.adapters.register_vector", lambda conn: None):
         yield
+
+
+# Autouse across the whole suite: the reranker is a process-wide
+# singleton (one cross-encoder per process, not one per request — see
+# `atrium.rerank_adapter.get_cached_reranker`). That makes the cache
+# process state that leaks between tests: a test that stubs the
+# factory would otherwise be handed the adapter an earlier test
+# cached. Clearing it before each test keeps every test honest about
+# what it builds.
+@pytest.fixture(autouse=True)
+def _reset_reranker_cache():
+    from atrium.rerank_adapter import reset_reranker_cache
+
+    reset_reranker_cache()
+    yield
+    reset_reranker_cache()
