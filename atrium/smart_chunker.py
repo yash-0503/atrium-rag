@@ -163,6 +163,40 @@ _STRATEGY_NAMES = (
 )
 
 
+def _env_chunking_mode() -> str:
+    """The default chunking mode, from CHUNKING_MODE or the built-in default.
+
+    A setting the operator can change without a code edit. An unknown
+    value falls back to the built-in default rather than raising at
+    import time: a typo in `.env` should not stop the service booting.
+    """
+    from atrium.config import env_str
+
+    mode = env_str("CHUNKING_MODE", "balanced").strip().lower()
+    if mode not in ("balanced", "precise", "context_rich", "auto"):
+        log.warning(
+            "CHUNKING_MODE=%r is not a chunking mode; using 'balanced' instead", mode,
+        )
+        return "balanced"
+    return mode
+
+
+# The mode used when a caller does not ask for one.
+#
+# This is the single place the production default lives. Every entry
+# point that needs a default — the HTTP ingest endpoints, the /jobs
+# worker, the pipeline, the CLI — reads it from here rather than
+# spelling "balanced" or "auto" out in its own signature, so changing
+# the default is one edit and not a dozen.
+#
+# An operator can change it without a code edit: the CHUNKING_MODE
+# environment variable (or the same key in `.env`) overrides it.
+#
+# `auto` is NOT the default. It resolves to `precise` (see
+# `_resolve_chunk_config`), and it is kept as an explicit opt-in for
+# callers that already ask for it by name.
+DEFAULT_CHUNKING_MODE: str = _env_chunking_mode()
+
 @dataclass(frozen=True)
 class ChunkConfig:
     """Immutable parameter set consumed by all 5 strategies.
@@ -195,7 +229,7 @@ class ChunkConfig:
     # Audit label: which preset (or "auto" / "custom") this config was
     # resolved from. Informational only — no strategy reads it — but it
     # makes a config self-describing when it's logged or serialized.
-    mode: str = "auto"
+    mode: str = DEFAULT_CHUNKING_MODE
 
     # -- validation -----------------------------------------------------
     #
@@ -324,10 +358,8 @@ PRESETS: dict = {
 
 # The production default, pinned. `chunk_default` and `DEFAULT_CHUNK_CONFIG`
 # are the documented back-compat surface for call sites that
-# predate the mode dispatcher. It is bound to PRESETS["precise"] — the
-# structure-aware strategy at 1200/100 chars, which is what the 19-fixture
-# benchmark measures.
-DEFAULT_CHUNK_CONFIG: ChunkConfig = PRESETS["precise"]
+# predate the mode dispatcher. It is bound to the default preset above.
+DEFAULT_CHUNK_CONFIG: ChunkConfig = PRESETS[DEFAULT_CHUNKING_MODE]
 
 
 def _validate_chunking_mode(mode: Optional[str]) -> str:
@@ -335,7 +367,7 @@ def _validate_chunking_mode(mode: Optional[str]) -> str:
     Returns the canonical mode string the rest of the dispatcher uses.
 
     Accepts:
-      - None / ""                 → "auto"
+      - None / ""                 → the default mode
       - "auto"                    → "auto"
       - "balanced" / "precise" / "context_rich"  → pass through
       - "custom"                  → pass through (caller must supply config)
@@ -344,7 +376,7 @@ def _validate_chunking_mode(mode: Optional[str]) -> str:
                                      "E" → "parent_child"
     """
     if mode is None or mode == "":
-        return "auto"
+        return DEFAULT_CHUNKING_MODE
     if mode in ("auto", "balanced", "precise", "context_rich", "custom"):
         return mode
     legacy_map = {
@@ -1175,7 +1207,7 @@ def _resolve_chunk_config(mode: str, config: Optional[dict]) -> ChunkConfig:
 
 
 def resolve_chunk_config(
-    mode: Optional[str] = "auto", config: Optional[dict] = None,
+    mode: Optional[str] = DEFAULT_CHUNKING_MODE, config: Optional[dict] = None,
 ) -> ChunkConfig:
     """Public: resolve a mode + override dict into a `ChunkConfig`.
 
@@ -1251,7 +1283,8 @@ def _assign_deterministic_ids(chunks: list, doc_id: str, strategy: str) -> list:
 
 
 def chunk_with_mode(elements, doc_id: str, file_name: str,
-                    mode: str = "auto", config: Optional[dict] = None) -> list:
+                    mode: str = DEFAULT_CHUNKING_MODE,
+                    config: Optional[dict] = None) -> list:
     """Mode-aware chunking entry point. The single dispatch the rest
     of the system (FastAPI endpoints, the benchmark harness) calls.
 

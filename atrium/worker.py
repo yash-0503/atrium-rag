@@ -26,6 +26,7 @@ from atrium.embedder_config import build_embedder, default_base_url
 from atrium.errors import NoReadableContentError
 from atrium.job_store import JobStore
 from atrium.pipeline import run_ingestion
+from atrium.smart_chunker import DEFAULT_CHUNKING_MODE
 from atrium.universal_parser import UniversalParser
 from atrium.vision_adapters import OllamaVisionAdapter
 
@@ -209,7 +210,9 @@ def _process_one(job: dict, parser, vision, ocr_adapter, embedder, db, job_store
     filename = payload.get("filename", "<unknown>")
     mime = payload.get("mime", "application/octet-stream")
     ocr_override = payload.get("ocr_override")
-    chunking_mode = payload.get("chunking_mode", "auto")
+    # A payload that predates the chunking modes carries no mode, so it
+    # takes the default rather than an arbitrary one.
+    chunking_mode = payload.get("chunking_mode") or DEFAULT_CHUNKING_MODE
     chunking_config = payload.get("chunking_config")
 
     try:

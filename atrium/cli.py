@@ -66,6 +66,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from atrium.smart_chunker import DEFAULT_CHUNKING_MODE
 from atrium.ui import THEME, space_status
 
 console = Console(theme=THEME)
@@ -1157,8 +1158,9 @@ def ingest(
         help="Document id for a single file (default: the file stem).",
     ),
     chunking_mode: str = typer.Option(
-        "auto", "--chunking-mode",
-        help="Chunking preset: auto, balanced, precise, context_rich, custom.",
+        DEFAULT_CHUNKING_MODE, "--chunking-mode",
+        help="Chunking preset: balanced (default), precise, context_rich, "
+             "auto (alias for precise), or custom.",
     ),
     chunking_config: Optional[str] = typer.Option(
         None, "--chunking-config",

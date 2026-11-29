@@ -14,7 +14,7 @@ log = logging.getLogger("ingest.pipeline")
 # routes through the dispatcher so /jobs picks up the same chunking
 # the consumer-facing /ingest + /retrieval_lab endpoints use, and so
 # future preset/strategy changes propagate without a pipeline edit.
-from atrium.smart_chunker import chunk_with_mode
+from atrium.smart_chunker import DEFAULT_CHUNKING_MODE, chunk_with_mode
 from atrium.universal_parser import PAGE_LEVEL_SKIP_REASONS, UniversalParser
 
 # ---------------------------------------------------------------------------
@@ -206,7 +206,7 @@ def ingest_document(
     parser: UniversalParser,
     embedder: EmbeddingAdapter,
     db: VectorDBAdapter,
-    chunking_mode: str = "auto",
+    chunking_mode: str = DEFAULT_CHUNKING_MODE,
     chunking_config: Optional[dict] = None,
 ) -> IngestResult:
     """Parse, chunk, embed and upsert one document.
@@ -306,7 +306,7 @@ def ingest_document(
 def run_ingestion(job_id: str, doc_id: str, file_bytes: bytes, filename: str, mime_type: str,
                   parser: UniversalParser, embedder: EmbeddingAdapter, db: VectorDBAdapter,
                   job_store,
-                  chunking_mode: str = "auto",
+                  chunking_mode: str = DEFAULT_CHUNKING_MODE,
                   chunking_config: Optional[dict] = None):
     try:
         job_store.update(job_id, status="running")

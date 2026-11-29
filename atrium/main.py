@@ -32,6 +32,7 @@ from atrium.security import (
     redacted_traceback,
     require_api_key_if_configured,
 )
+from atrium.smart_chunker import DEFAULT_CHUNKING_MODE
 from atrium.universal_parser import UniversalParser
 
 # Import the new modules
@@ -739,7 +740,7 @@ def _parse_chunking_overrides(
 
     from atrium.smart_chunker import resolve_chunk_config
 
-    mode = (chunking_mode or "auto").strip() or "auto"
+    mode = (chunking_mode or DEFAULT_CHUNKING_MODE).strip() or DEFAULT_CHUNKING_MODE
     overrides = None
     if chunking_config:
         try:
@@ -759,7 +760,7 @@ async def _run_one_ingestion(
     file_bytes: bytes,
     filename: str,
     doc_id: Optional[str],
-    chunking_mode: str = "auto",
+    chunking_mode: str = DEFAULT_CHUNKING_MODE,
     chunking_config: Optional[dict] = None,
 ) -> dict:
     """One file's worth of ingest, gated by the concurrency semaphore.
@@ -824,10 +825,11 @@ async def ingest(
     files: list[UploadFile] = File(..., description="One or more files to ingest"),
     doc_ids: Optional[str] = Form(None, description="Optional comma-separated doc_ids aligned with files order"),
     chunking_mode: str = Form(
-        "auto",
+        DEFAULT_CHUNKING_MODE,
         description=(
-            "Chunking strategy for this request: auto, balanced, precise, "
-            "context_rich, or custom (with chunking_config)."
+            "Chunking strategy for this request: balanced (default), precise, "
+            "context_rich, auto (alias for precise), or custom (with "
+            "chunking_config)."
         ),
     ),
     chunking_config: Optional[str] = Form(
@@ -961,7 +963,7 @@ async def enqueue_job(
     request: Request,
     file: UploadFile = File(..., description="The document to ingest asynchronously."),
     doc_id: Optional[str] = Form(None, description="Optional document id."),
-    chunking_mode: str = Form("auto"),
+    chunking_mode: str = Form(DEFAULT_CHUNKING_MODE),
     chunking_config: Optional[str] = Form(None),
     ocr_override: Optional[bool] = Form(None),
 ):
@@ -1055,7 +1057,7 @@ def get_job(job_id: str):
 async def preview_chunks(
     request: Request,
     file: UploadFile,
-    chunking_mode: str = Form("auto"),
+    chunking_mode: str = Form(DEFAULT_CHUNKING_MODE),
     chunking_config: Optional[str] = Form(None),
 ):
     """Dry-run endpoint: Parses the document and returns chunks without embedding or storing them."""
@@ -1377,7 +1379,7 @@ async def retrieval_lab_prepare(
         if chunk_with_mode is not None:
             return chunk_with_mode(
                 raw, doc_id="lab", file_name=upload_name,
-                mode=chunking_mode or "auto", config=None,
+                mode=chunking_mode or DEFAULT_CHUNKING_MODE, config=None,
             )
         return chunk_elements(raw, doc_id="lab", file_name=upload_name)
 
@@ -1498,7 +1500,7 @@ async def retrieval_lab_prepare(
         "truncated": truncated,
         "filename": _upload_filename(file),
         "mime": mime,
-        "chunking_mode": chunking_mode or "auto",
+        "chunking_mode": chunking_mode or DEFAULT_CHUNKING_MODE,
         "n_chunks": len(chunks_out),
         "n_indexed": len(embed_texts),
         "chunks": chunks_out,
@@ -1771,12 +1773,18 @@ def retrieval_lab_ui():
                         <label class="block text-xs text-gray-400 uppercase mb-2">Chunking mode</label>
                         <select id="chunkingMode" class="w-full bg-gray-900 border border-gray-700 rounded
                             text-gray-200 text-sm px-3 py-2 focus:outline-none focus:border-blue-500">
-                            <option value="auto" selected>Auto (default)</option>
-                            <option value="balanced">Balanced</option>
+                            <option value="balanced" selected>Balanced (default)</option>
                             <option value="precise">Precise</option>
                             <option value="context_rich">Context Rich</option>
+                            <option value="auto">Auto (same as Precise)</option>
                             <option value="custom">Custom</option>
                         </select>
+                    </div>
+                    <div id="chunkingConfigWrap" class="hidden">
+                        <label class="block text-xs text-gray-400 uppercase mb-2">Custom config (JSON)</label>
+                        <input type="text" id="chunkingConfig" placeholder='{"target_chars": 900}'
+                            class="w-full bg-gray-900 border border-gray-700 rounded text-gray-200 text-sm
+                            px-3 py-2 focus:outline-none focus:border-blue-500" />
                     </div>
                 </div>
                 <div class="flex items-center gap-3">
@@ -1827,6 +1835,8 @@ def retrieval_lab_ui():
         <script>
             const fileInput = document.getElementById('fileInput');
             const chunkingMode = document.getElementById('chunkingMode');
+            const chunkingConfig = document.getElementById('chunkingConfig');
+            const chunkingConfigWrap = document.getElementById('chunkingConfigWrap');
             const prepareBtn = document.getElementById('prepareBtn');
             const prepareStatus = document.getElementById('prepareStatus');
             const chunkSection = document.getElementById('chunkSection');
@@ -1854,6 +1864,13 @@ def retrieval_lab_ui():
                 else { loading.classList.add('hidden'); }
             }
 
+            // The custom mode needs a config to be meaningful — the
+            // server rejects "custom" with no overrides — so the field
+            // only appears for that mode.
+            chunkingMode.addEventListener('change', () => {
+                chunkingConfigWrap.classList.toggle('hidden', chunkingMode.value !== 'custom');
+            });
+
             prepareBtn.addEventListener('click', async () => {
                 const file = fileInput.files[0];
                 if (!file) { prepareStatus.textContent = 'Pick a file first.'; return; }
@@ -1868,6 +1885,9 @@ def retrieval_lab_ui():
                 const fd = new FormData();
                 fd.append('file', file);
                 fd.append('chunking_mode', chunkingMode.value);
+                if (chunkingMode.value === 'custom') {
+                    fd.append('chunking_config', chunkingConfig.value.trim());
+                }
 
                 try {
                     const resp = await fetch('/retrieval_lab/prepare', { method: 'POST', body: fd });

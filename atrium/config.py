@@ -193,6 +193,12 @@ DEFAULTS: Dict[str, str] = {
     # memory until the whole document is embedded. These bound that.
     "MAX_CHUNKS_PER_DOCUMENT": "50000",
     "MAX_PAGES_PER_DOCUMENT": "10000",
+    # The chunking preset used when a request does not ask for one:
+    # balanced (the baseline sliding-window strategy), precise (the
+    # structure-aware strategy), context_rich (parent-child), or auto
+    # (an alias for precise). Changing this changes what every
+    # un-specified ingest produces.
+    "CHUNKING_MODE": "balanced",
     # How many files one /ingest request may carry. Each file is read
     # into memory while it is ingested, so this bounds the request.
     "MAX_FILES_PER_REQUEST": "32",
