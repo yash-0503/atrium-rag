@@ -1291,9 +1291,9 @@ def search(
 
     reranker = None
     if rerank:
-        from atrium.rerank_adapter import build_reranker
+        from atrium.rerank_adapter import get_cached_reranker
 
-        reranker = build_reranker()
+        reranker = get_cached_reranker()
         if reranker is None:
             _err_console().print(
                 "[warn]reranker unavailable — falling back to vector ranking. "

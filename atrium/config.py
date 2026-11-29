@@ -144,6 +144,7 @@ DEFAULTS: Dict[str, str] = {
     "RERANK_DEVICE": "",
     "RERANK_BACKEND": "",
     "RERANK_MAX_LENGTH": "512",
+    "RERANK_LOAD_RETRY_SECONDS": "300",
     "FLASHRANK_CACHE_DIR": "",
     "COHERE_API_KEY": "",
     # -- retrieval ---------------------------------------------------------

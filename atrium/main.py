@@ -590,9 +590,14 @@ async def search(body: SearchRequest):
     reranker = None
     want_rerank = body.rerank if body.rerank is not None else env_bool("RERANK_ENABLED")
     if want_rerank:
-        from atrium.rerank_adapter import build_reranker
+        from atrium.rerank_adapter import get_cached_reranker
 
-        reranker = build_reranker(force=True)
+        # One adapter per process, reused by every request (see
+        # `get_cached_reranker`): the cross-encoder is built and
+        # loaded once, not once per request. Building it imports torch
+        # and sniffs for CUDA, so it happens in a thread — never on
+        # the event loop.
+        reranker = await asyncio.to_thread(get_cached_reranker, force=True)
         if reranker is None:
             if body.rerank is True:
                 # The caller asked for reranking explicitly. Silently
