@@ -124,9 +124,11 @@ def test_run_ingestion_forwards_only_mode_defaulting_config():
 
 def test_run_ingestion_forwards_only_config_defaulting_mode():
     """Caller can pass chunking_config without chunking_mode. mode
-    must default to 'auto'."""
+    must default to the production default."""
+    from atrium.smart_chunker import DEFAULT_CHUNKING_MODE
+
     captured = _invoke(chunking_config={"max_chunk_chars": 999})
-    assert captured["mode"] == "auto"
+    assert captured["mode"] == DEFAULT_CHUNKING_MODE
     assert captured["config"] == {"max_chunk_chars": 999}
 
 
@@ -144,16 +146,18 @@ def test_run_ingestion_forwards_context_rich_explicit_settings():
 # ---------------------------------------------------------------------------
 
 
-def test_run_ingestion_defaults_to_auto_and_none_when_no_kwargs():
+def test_run_ingestion_defaults_to_the_default_mode_and_none_when_no_kwargs():
     """Existing /ingest callers invoke run_ingestion
     without any chunking kwargs. run_ingestion must still use the
-    historical defaults: mode='auto', config=None.
+    production default mode, and config=None.
 
     This test passes both before and after the fix; it guards against
     an accidental default change in a future edit.
     """
+    from atrium.smart_chunker import DEFAULT_CHUNKING_MODE
+
     captured = _invoke()
-    assert captured["mode"] == "auto"
+    assert captured["mode"] == DEFAULT_CHUNKING_MODE
     assert captured["config"] is None
 
 

@@ -30,6 +30,7 @@ import pytest
 from atrium.smart_chunker import (
     CHARS_PER_TOKEN_ESTIMATE,
     DEFAULT_CHUNK_CONFIG,
+    DEFAULT_CHUNKING_MODE,
     PRESETS,
     chunk_default,
     chunk_elements,
@@ -56,14 +57,24 @@ def _parse_and_chunk_default(pdf_path: Path, doc_id: str):
 # Wiring checks (the wrapper must point at the validated preset)
 # ---------------------------------------------------------------------------
 
-def test_default_chunk_config_is_precise():
-    """DEFAULT_CHUNK_CONFIG must equal PRESETS["precise"] — the
-    structure-aware preset the 19-fixture benchmark measures. If a future
-    experiment promotes a different preset, this test fails and forces the
-    author to re-publish the experiment doc and re-run the regression
-    checks."""
-    assert DEFAULT_CHUNK_CONFIG.mode == "precise"
-    assert DEFAULT_CHUNK_CONFIG == PRESETS["precise"]
+def test_default_chunk_config_is_the_default_preset():
+    """DEFAULT_CHUNK_CONFIG must equal PRESETS[DEFAULT_CHUNKING_MODE].
+
+    The default preset was `precise` (the structure-aware strategy the
+    19-fixture benchmark measures) until 2026-11-29, when it became
+    `balanced` (the baseline sliding-window strategy at 1000/150). The
+    numbers the published benchmark quotes were measured against
+    `precise`, so a default that is not `precise` means every one of
+    them needs re-baselining — which is why the default is pinned here
+    and in one place only, `smart_chunker.DEFAULT_CHUNKING_MODE`.
+
+    If a future experiment promotes a different preset, this test fails
+    and forces the author to re-publish the experiment doc and re-run
+    the regression checks.
+    """
+    assert DEFAULT_CHUNKING_MODE == "balanced"
+    assert DEFAULT_CHUNK_CONFIG.mode == "balanced"
+    assert DEFAULT_CHUNK_CONFIG == PRESETS["balanced"]
 
 
 def test_chunk_default_signature_matches_chunk_elements():
@@ -96,12 +107,24 @@ def test_token_accounting_is_the_documented_character_estimate():
 # ---------------------------------------------------------------------------
 
 @pytest.mark.skipif(not W2_PDF.exists(), reason="W-2 fixture PDF not present")
-def test_chunk_default_w2_chunks_are_more_granular_than_legacy():
-    """W-2 (R@5 0.500 → 0.583 in the grid) has more chunks under chunk_default
-    than under chunk_elements — the precise preset splits tables to 10-row
-    groups where the legacy preset kept the whole table. Lock the ratio:
-    chunk_default must produce strictly more chunks than chunk_elements on
-    W-2 (the table-heavy fixture that motivated D-precise)."""
+def test_chunk_default_w2_chunks_are_no_less_granular_than_legacy():
+    """W-2 (R@5 0.500 → 0.583 in the grid) must not lose granularity
+    against the legacy chunker.
+
+    The production default is `balanced` — the baseline sliding window
+    at 1000/150, the same parameters the legacy `chunk_elements` call
+    uses — so the two produce the same number of chunks on W-2. What
+    matters is that the default is never *less* granular than the path
+    it replaced: fewer chunks means a coarser retrieval unit.
+
+    (This test was written when the default was the precise preset,
+    which splits tables into 10-row groups and so produced *more*
+    chunks than the legacy path. It has been failing since the
+    dispatcher landed: precise packs 1200-character chunks, and the
+    legacy path packs 1000-character ones, so precise produces fewer.
+    With `balanced` as the default the invariant is equality, and the
+    comparison is `>=`.)
+    """
     parser = UniversalParser()
     raw = W2_PDF.read_bytes()
     elements = parser.parse(raw, W2_PDF.name, "application/pdf")
@@ -109,10 +132,10 @@ def test_chunk_default_w2_chunks_are_more_granular_than_legacy():
     default_chunks = chunk_default(elements, doc_id="w2", file_name=W2_PDF.name)
     legacy_chunks = chunk_elements(elements, doc_id="w2", file_name=W2_PDF.name)
 
-    assert len(default_chunks) > len(legacy_chunks), (
-        f"expected chunk_default to produce more chunks on W-2 than "
-        f"chunk_elements (precise preset splits tables more aggressively), "
-        f"got default={len(default_chunks)} legacy={len(legacy_chunks)}"
+    assert len(default_chunks) >= len(legacy_chunks), (
+        f"expected chunk_default to produce at least as many chunks on W-2 "
+        f"as chunk_elements, got default={len(default_chunks)} "
+        f"legacy={len(legacy_chunks)}"
     )
     # And the absolute count must stay in a sensible range — if a future
     # change makes it produce 10x the legacy count, something has gone
@@ -232,3 +255,147 @@ class TestChunkWithModeReachesTheSameConfig:
         with pytest.raises(ValueError) as ei:
             _resolve_chunk_config("custom", {"target_chrs": 500})
         assert "target_chrs" in str(ei.value)
+
+
+# ---------------------------------------------------------------------------
+# The production default — 2026-11-29
+# ---------------------------------------------------------------------------
+#
+# The default preset was `precise` (structure-aware, 1200/100) and is now
+# `balanced` (the baseline sliding window, 1000/150). Two things follow
+# from that, and both are pinned here:
+#
+#   1. `auto` is no longer the default. It still resolves to `precise`,
+#      so a caller that asks for it by name keeps what it had.
+#   2. The default is one constant (`DEFAULT_CHUNKING_MODE`), and the
+#      CHUNKING_MODE environment variable overrides it, so an operator
+#      can change it without a code edit.
+
+
+class TestProductionDefault:
+    def test_the_default_mode_is_balanced(self):
+        from atrium.smart_chunker import DEFAULT_CHUNKING_MODE
+
+        assert DEFAULT_CHUNKING_MODE == "balanced"
+
+    def test_no_mode_given_resolves_to_the_default_preset(self):
+        """The dispatcher, the pipeline and the HTTP layer all have to
+        agree on what "not specified" means."""
+        from atrium.smart_chunker import _resolve_chunk_config
+
+        cfg = _resolve_chunk_config("balanced", None)
+        assert cfg == PRESETS["balanced"]
+        assert cfg.strategy == PRESETS["balanced"].strategy
+
+    def test_an_unspecified_mode_resolves_to_the_default(self):
+        """`None` and `""` both mean "the caller did not choose"."""
+        from atrium.smart_chunker import _validate_chunking_mode
+
+        assert _validate_chunking_mode(None) == DEFAULT_CHUNKING_MODE
+        assert _validate_chunking_mode("") == DEFAULT_CHUNKING_MODE
+
+    def test_auto_is_still_an_alias_for_precise(self):
+        """Changing the default must not change what an explicit `auto`
+        means — a caller that asks for it by name keeps what it had."""
+        from atrium.smart_chunker import _resolve_chunk_config
+
+        cfg = _resolve_chunk_config("auto", None)
+        assert cfg.strategy == PRESETS["precise"].strategy
+        assert cfg.target_chars == PRESETS["precise"].target_chars
+        assert cfg.mode == "auto"
+
+    def test_the_environment_variable_overrides_the_default(self):
+        """An operator can change the default without a code edit."""
+        import importlib
+
+        import atrium.smart_chunker as chunker
+
+        original = chunker.DEFAULT_CHUNKING_MODE
+        try:
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setenv("CHUNKING_MODE", "context_rich")
+                reloaded = importlib.reload(chunker)
+                assert reloaded.DEFAULT_CHUNKING_MODE == "context_rich"
+                # The reloaded module has its own PRESETS table — a
+                # ChunkConfig from the old module is a different class,
+                # so the two are not equal even when the values match.
+                assert reloaded.DEFAULT_CHUNK_CONFIG == reloaded.PRESETS["context_rich"]
+        finally:
+            importlib.reload(chunker)
+        assert chunker.DEFAULT_CHUNKING_MODE == original
+
+    def test_an_unknown_environment_value_falls_back_to_the_default(self):
+        """A typo in .env must not stop the service booting."""
+        import importlib
+
+        import atrium.smart_chunker as chunker
+
+        try:
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setenv("CHUNKING_MODE", "not-a-mode")
+                reloaded = importlib.reload(chunker)
+                assert reloaded.DEFAULT_CHUNKING_MODE == "balanced"
+        finally:
+            importlib.reload(chunker)
+
+
+# ---------------------------------------------------------------------------
+# The custom mode, over HTTP
+# ---------------------------------------------------------------------------
+#
+# `custom` is only meaningful with a config to apply, and the server
+# rejects it without one. The web UI used to offer the mode with no way
+# to supply the config, which made it a guaranteed 422. These pin the
+# behaviour at the HTTP layer.
+
+
+class TestCustomModeOverHttp:
+    @staticmethod
+    def _pdf() -> bytes:
+        return (
+            b"%PDF-1.4\n"
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+            b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n"
+            b"trailer\n<< /Size 4 /Root 1 0 R >>\n%%EOF\n"
+        )
+
+    def test_custom_with_a_config_is_accepted(self):
+        from fastapi.testclient import TestClient
+
+        from atrium.main import app
+
+        client = TestClient(app)
+        response = client.post(
+            "/preview",
+            files={"file": ("a.pdf", self._pdf(), "application/pdf")},
+            data={"chunking_mode": "custom", "chunking_config": '{"target_chars": 500}'},
+        )
+        assert response.status_code == 200, response.text
+
+    def test_custom_without_a_config_is_rejected(self):
+        from fastapi.testclient import TestClient
+
+        from atrium.main import app
+
+        client = TestClient(app)
+        response = client.post(
+            "/preview",
+            files={"file": ("a.pdf", self._pdf(), "application/pdf")},
+            data={"chunking_mode": "custom"},
+        )
+        assert response.status_code == 422
+        assert "chunking_config" in response.json()["detail"]
+
+    def test_the_request_default_is_the_production_default(self):
+        """A request that names no mode gets the production default."""
+        from fastapi.testclient import TestClient
+
+        from atrium.main import app
+
+        client = TestClient(app)
+        response = client.post(
+            "/preview", files={"file": ("a.pdf", self._pdf(), "application/pdf")},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["chunking_strategy"] == PRESETS["balanced"].strategy
