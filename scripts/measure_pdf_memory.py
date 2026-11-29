@@ -111,7 +111,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     for path in documents:
         data = path.read_bytes()
         parser_ = UniversalParser()
-        before = rss_mb()
+        rss_mb()
         t0 = time.time()
         elements = parser_.parse(data, path.name, detect_mime(path))
         elapsed = time.time() - t0
