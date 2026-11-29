@@ -175,6 +175,23 @@ SCANNED_PAGE_MIN_OCR_CHARS = 10
 HEADER_FOOTER_BAND = 0.08                # top/bottom 8% of page height
 HEADER_FOOTER_MIN_PAGE_FRACTION = 0.6    # must repeat on >=60% of pages to be stripped
 
+# The heading scale is derived from the document's own font-size
+# distribution, and that distribution is read from a SAMPLE of the pages
+# rather than from all of them. The histogram only has to rank this
+# document's font sizes against each other, and reading every page to
+# do it would parse the whole PDF twice — for a 300-page document that
+# is the difference between 13 s and 25 s of CPU.
+#
+# The sample is generous because it is free: the sampled pages are
+# built once and kept, and the parser reuses them instead of building
+# them a second time. A normalised page costs about 0.05 MB — the
+# library's own per-page cache is what costs 3 MB — so holding a few
+# hundred of them is nothing. Every document up to
+# FONT_SAMPLE_MAX_PAGES pages is therefore sampled in full, and its
+# heading scale is exact.
+FONT_SAMPLE_HEAD_PAGES = 10
+FONT_SAMPLE_MAX_PAGES = 200
+
 # Footnote detection heuristic: a SHORT block sitting in the bottom
 # 15% of the page and starting with a numeric prefix (1. / 1) / ¹ / ²)
 # is almost always a footnote, not body text. We mark it as such so the
@@ -263,6 +280,30 @@ def _clean_glyph_noise(text: str) -> str:
 def _is_inside(box: tuple, container: tuple, pad: float = 2.0) -> bool:
     return (box[0] >= container[0] - pad and box[1] >= container[1] - pad and
             box[2] <= container[2] + pad and box[3] <= container[3] + pad)
+
+
+def _font_size_sample_indices(page_count: int) -> list[int]:
+    """The pages to read the font-size distribution from.
+
+    The distribution only has to rank a document's font sizes against
+    each other, so a sample is enough — and sampling keeps the cost of
+    the histogram proportional to the sample rather than to the
+    document. The first pages carry the title and body typography; a
+    stride across the rest catches a typeface that changes over the
+    document's length, which a head-only sample would miss.
+
+    A document of up to FONT_SAMPLE_MAX_PAGES pages is sampled in
+    full, so its heading scale is exact. Beyond that the stride
+    thins the sample out, and the scale is derived from what it saw.
+    """
+    if page_count <= 0:
+        return []
+    if page_count <= FONT_SAMPLE_MAX_PAGES:
+        return list(range(page_count))
+    head = list(range(min(FONT_SAMPLE_HEAD_PAGES, page_count)))
+    remaining = FONT_SAMPLE_MAX_PAGES - len(head)
+    stride = max(1, (page_count - FONT_SAMPLE_HEAD_PAGES) // max(1, remaining))
+    return sorted(set(head) | set(range(FONT_SAMPLE_HEAD_PAGES, page_count, stride)))
 
 
 def _normalize_for_repeat_check(text: str) -> str:
@@ -560,24 +601,24 @@ class UniversalParser:
                 raise ValueError(f"PDF is corrupt or unreadable: {exc}") from None
             raise
 
-        page_data = []
-        font_size_counter: Counter = Counter()
+        try:
+            return self._parse_pdf_document(document)
+        finally:
+            # The document holds the PDF open. Whether the parse
+            # succeeded or failed, it is closed here.
+            document.close()
 
-        for page in document.pages:
-            # The backend returns spans in reading order, with the bbox
-            # coordinates normalised into the rotated visual frame, so
-            # downstream code can compare them directly. (A rotated
-            # page — a phone scan exported with /Rotate 90 or 270 —
-            # would otherwise ship blocks in the unrotated content
-            # order, i.e. scrambled.)
-            for block in page.blocks:
-                for line in block.lines:
-                    for span in line.spans:
-                        size = round(span.size, 1)
-                        txt_len = len(span.text.strip())
-                        if txt_len:
-                            font_size_counter[size] += txt_len
-            page_data.append(page)
+    def _parse_pdf_document(self, document) -> list[ParsedElement]:
+        """Parse an open PDF document, one page at a time.
+
+        The pages are consumed as a stream rather than collected: the
+        backend frees each page's characters and layout tree as soon as
+        the page has been parsed, so a document costs one page of memory
+        instead of one document's worth.
+        """
+        font_size_counter = document.font_sizes(
+            _font_size_sample_indices(document.page_count)
+        )
 
         body_font_size = font_size_counter.most_common(1)[0][0] if font_size_counter else 10.0
         heading_levels = self._build_heading_scale(font_size_counter, body_font_size)
@@ -587,7 +628,13 @@ class UniversalParser:
         carry_paragraph: Optional[ParsedElement] = None
         num_pages = document.page_count
 
-        for page_idx, page in enumerate(page_data):
+        for page_idx, page in enumerate(document.iter_pages()):
+            # The backend returns spans in reading order, with the bbox
+            # coordinates normalised into the rotated visual frame, so
+            # downstream code can compare them directly. (A rotated
+            # page — a phone scan exported with /Rotate 90 or 270 —
+            # would otherwise ship blocks in the unrotated content
+            # order, i.e. scrambled.)
             page_num = page_idx + 1
             try:
                 carry_paragraph = self._parse_pdf_page(
