@@ -216,7 +216,10 @@ def retrieve_and_rerank(
         top_k: result count to return.
         reranker: optional cross-encoder (`atrium.rerank_adapter`).
             When provided, the candidate set is widened to
-            `max(top_k, candidate_k)` and rerank truncates to top_k.
+            `max(top_k, candidate_k)` and the reranker scores all of
+            it. The final truncation to `top_k` happens after the
+            parent dedup, so turning the reranker on never changes
+            how many results come back.
             When None, vector order is used (no rerank).
         candidate_k: candidate-set width when `reranker` is set.
             Callers control this so /search and the harness can use
@@ -366,7 +369,8 @@ def retrieve_and_rerank(
 
     # Step 2 — optional rerank. Cross-encoders score child text (not
     # parent) — they're optimized for short passages. The reranker
-    # returns up to top_k RerankCandidate entries with new scores.
+    # scores the whole candidate set and returns one entry per
+    # candidate, with new scores.
     #
     # `reranked` records whether the cross-encoder actually scored the
     # results. A reranker that failed falls back to vector order, and
@@ -374,7 +378,7 @@ def retrieve_and_rerank(
     # reranking happened.
     if reranker is not None:
         hits, reranked = _apply_rerank(
-            query_text, raw_candidates, top_k, reranker,
+            query_text, raw_candidates, reranker,
         )
     else:
         hits, reranked = raw_candidates, False
@@ -393,14 +397,15 @@ def retrieve_and_rerank(
 
     # Step 5 — the caller asked for top_k results.
     #
-    # The truncation is HERE, at the end, and not in the rerank
-    # fallback: the candidate set is deliberately wider than top_k so
-    # that the cross-encoder has something to choose from and so that
-    # the parent dedup has the breadth to survive collapsing many
-    # children into one parent. Cutting it earlier would throw that
-    # away. The v1 path was already truncated by the dedup; the v0
-    # path was not, which is how a request for 3 results could come
-    # back with 30.
+    # The truncation is HERE, at the end — not in the rerank stage and
+    # not in the rerank fallback. The candidate set is deliberately
+    # wider than top_k so that the cross-encoder has something to
+    # choose from and so that the parent dedup has the breadth to
+    # survive collapsing many children into one parent. Cutting it
+    # earlier would throw that away: a `top_k=8` request would come
+    # back with fewer results the moment the reranker was switched on.
+    # The v1 path was already truncated by the dedup; the v0 path was
+    # not, which is how a request for 3 results could come back with 30.
     hits = hits[: max(int(top_k), 0)]
 
     if stats is not None:
@@ -639,7 +644,7 @@ def _hybrid_fuse(
     return out
 
 
-def _apply_rerank(query_text, candidates, top_k, reranker):
+def _apply_rerank(query_text, candidates, reranker):
     """Optional cross-encoder rerank. On success returns the reranked
     list (preserving original child payload via id lookup); on failure
     returns the input list sorted by vector score.
@@ -648,6 +653,14 @@ def _apply_rerank(query_text, candidates, top_k, reranker):
     cross-encoder actually scored these results. The caller reports it
     to the API, so a reranker that failed must not be reported as
     though it worked.
+
+    Both paths return the WHOLE candidate set, not a slice of it. The
+    truncation to `top_k` is the caller's job, and it has to happen
+    after the parent dedup: the candidate set is deliberately wider
+    than `top_k` so that the dedup has the breadth to survive
+    collapsing many children into one parent. Truncating here is what
+    made `/search` return fewer results the moment the reranker was
+    switched on.
 
     A failure is an **exception** from the adapter, not a returned
     list. The adapters are required to raise (see the
@@ -673,7 +686,19 @@ def _apply_rerank(query_text, candidates, top_k, reranker):
             )
             for h in candidates
         ]
-        reranked = reranker.rerank(query_text, rq, top_k)
+        # Score the WHOLE candidate set. The adapters truncate to the
+        # `top_k` they are handed, so passing the caller's `top_k`
+        # here would cut the candidate set down before the parent
+        # dedup ran — and the dedup then has too few parents left to
+        # fill the requested `top_k`. Passing the candidate count
+        # scores everything and keeps everything; the truncation to
+        # `top_k` happens once, at the end of the pipeline.
+        #
+        # The scoring cost is unchanged: the local adapters already
+        # scored every candidate they were given and only sliced the
+        # result afterwards, and the remote one is sent the same
+        # documents either way — only more of its results are kept.
+        reranked = reranker.rerank(query_text, rq, len(rq))
     except Exception:
         reranked = None
 
@@ -681,11 +706,10 @@ def _apply_rerank(query_text, candidates, top_k, reranker):
         # Rerank failed (or no reranker input) — fall back to vector
         # order.
         #
-        # The whole candidate set is returned, NOT a slice of top_k.
-        # The candidate set is deliberately wider than top_k: the
-        # cross-encoder picks from it, and the parent dedup needs the
-        # extra breadth to survive collapsing many children into one
-        # parent. The caller truncates the final list to top_k.
+        # The whole candidate set is returned, NOT a slice of top_k:
+        # the parent dedup needs the extra breadth to survive
+        # collapsing many children into one parent, and the caller
+        # truncates the final list to top_k.
         #
         # `score_type` is left as the dense stage set it, so a caller
         # reading these scores knows they are cosine (or RRF) values
