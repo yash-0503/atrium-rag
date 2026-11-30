@@ -192,12 +192,19 @@ class TestRerankOnCorrectness:
             db, [0.0], "query text", top_k=5,
             reranker=reranker, candidate_k=20,
         )
-        # Reranker was called with up to 20 candidates (over-fetched), top_k=5.
+        # Reranker was called with the over-fetched candidate set (20
+        # candidates), and was asked to score ALL of them.
+        #
+        # The `top_k` handed to the adapter used to be the caller's
+        # `top_k`, which truncated the candidate set before the parent
+        # dedup ran. The truncation to `top_k` is the caller's job and
+        # happens after the dedup — see
+        # `tests/test_rerank_candidate_breadth.py`.
         assert reranker.calls, "reranker must have been called"
         query, n_cands, k = reranker.calls[0]
         assert query == "query text"
         assert n_cands > 0
-        assert k == 5
+        assert k == n_cands
 
     def test_v1_rerank_then_dedup_yields_distinct_parents(self):
         # 20 children, all parent="p1" — rerank orders them, then

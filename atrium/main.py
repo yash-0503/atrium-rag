@@ -533,8 +533,10 @@ class SearchRequest(BaseModel):
     candidate_k: Optional[int] = Field(
         None,
         description=(
-            "How many candidates the reranker scores before truncation. "
-            "Default 30. Only used when the rerank stage is on."
+            "How many candidates the reranker scores. Default 30. These "
+            "candidates survive into the parent dedup, so a wider set "
+            "yields more distinct parents. Only used when the rerank "
+            "stage is on."
         ),
     )
     score_threshold: Optional[float] = Field(
