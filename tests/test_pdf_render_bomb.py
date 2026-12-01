@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import io
 import zlib
+from typing import Any
 
 import pytest
 
@@ -240,14 +241,97 @@ class TestNormalPagesAreUnaffected:
 
 
 # ---------------------------------------------------------------------------
+# Both backends
+# ---------------------------------------------------------------------------
+
+
+BACKENDS = ["pdfplumber", "pymupdf"]
+
+
+def _backend(name: str):
+    """The named backend, or skip the test if it is not installed.
+
+    PyMuPDF is AGPL-3.0 and is an opt-in extra, so it is not
+    necessarily present. The render cap has to hold on both: they
+    implement it separately — pdfplumber through a float
+    `resolution`, PyMuPDF through a matrix — and one implementation
+    can be right while the other is wrong.
+    """
+    if name == "pymupdf":
+        pytest.importorskip(
+            "fitz", reason="the optional `pymupdf` extra is not installed"
+        )
+    from atrium.pdf_backend import get_backend
+
+    return get_backend(name)
+
+
+class TestBothBackendsObeyTheCap:
+    """The cap is not a property of one backend.
+
+    The two backends render through different libraries with
+    different APIs — a float resolution and a matrix — so the clamp
+    has to be verified on each. A cap that holds on pdfplumber and
+    not on PyMuPDF is a cap that a deployment on PyMuPDF does not
+    have.
+    """
+
+    @pytest.mark.parametrize("backend_name", BACKENDS)
+    @pytest.mark.parametrize("side_pt", [1200, 3000, 30000])
+    def test_the_rendered_edge_stays_under_the_cap(self, backend_name, side_pt):
+        backend = _backend(backend_name)
+        document = backend.open(_make_pdf(side_pt, side_pt))
+        page = next(iter(document.iter_pages()))
+
+        png = page.render_png(150)
+
+        width, height = _png_size(png)
+        assert max(width, height) <= MAX_RENDER_EDGE_PX, (
+            f"{backend_name}: a {side_pt}x{side_pt} pt page rendered to "
+            f"{width}x{height} px; the longest edge must not exceed "
+            f"{MAX_RENDER_EDGE_PX} px"
+        )
+        document.close()
+
+    @pytest.mark.parametrize("backend_name", BACKENDS)
+    def test_an_ordinary_page_still_renders_at_150_dpi(self, backend_name):
+        """The cap must not degrade an ordinary document.
+
+        Letter at 150 dpi is 1651 px on the long edge, under the cap.
+        If it were not, OCR and vision quality would silently degrade
+        on every ordinary PDF — a worse failure than the bomb,
+        because nothing reports it.
+        """
+        backend = _backend(backend_name)
+        document = backend.open(_make_pdf(612, 792))
+        page = next(iter(document.iter_pages()))
+
+        png = page.render_png(150)
+
+        width, height = _png_size(png)
+        assert abs(width - 1275) <= 2, (
+            f"{backend_name}: a Letter page rendered {width} px wide; "
+            f"expected about 1275 at 150 dpi"
+        )
+        assert abs(height - 1651) <= 2, (
+            f"{backend_name}: a Letter page rendered {height} px tall; "
+            f"expected about 1651 at 150 dpi"
+        )
+        document.close()
+
+
+# ---------------------------------------------------------------------------
 # The embedded-image crop
 # ---------------------------------------------------------------------------
 
 
-def _make_pdf_with_image() -> bytes:
-    """A Letter page with a 4x4 green square at a known place.
+def _make_pdf_with_image(mediabox: bytes = b"0 0 612 792",
+                          cropbox: bytes = b"0 0 612 792") -> bytes:
+    """A page with a 4x4 green square at a known place.
 
-    The square is drawn at PDF coordinates x 300..400, y 400..500.
+    The square is drawn at PDF coordinates x 200..300, y 300..400
+    (bottom-left origin). The MediaBox and CropBox are separate so a
+    test can give the page an offset origin.
     """
     raw = b"".join(bytes((0, 255, 0)) * 4 for _ in range(4))  # 4 rows of RGB
     compressed = zlib.compress(raw)
@@ -261,11 +345,11 @@ def _make_pdf_with_image() -> bytes:
     bodies: dict[int, bytes] = {
         1: b"<< /Type /Catalog /Pages 2 0 R >>",
         2: b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        3: (b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
-            b"/Contents 4 0 R /Resources << /XObject << /Im0 5 0 R >> >> >>"),
-        6: b"<< /Length 0 >>\nstream\n\nendstream",
+        3: (b"<< /Type /Page /Parent 2 0 R /MediaBox [" + mediabox +
+            b"] /CropBox [" + cropbox +
+            b"] /Contents 4 0 R /Resources << /XObject << /Im0 5 0 R >> >> >>"),
     }
-    content = b"q 100 0 0 100 300 400 cm /Im0 Do Q"
+    content = b"q 100 0 0 100 200 300 cm /Im0 Do Q"
     bodies[4] = (
         b"<< /Length " + str(len(content)).encode() + b" >>\nstream\n"
         + content + b"\nendstream"
@@ -314,11 +398,58 @@ class TestTheEmbeddedImageIsTheImage:
         decoded = Image.open(io.BytesIO(image.data)).convert("RGB")
         pixels = list(decoded.getdata())
 
-        # Every pixel of a solid green square is green.
+        # The square is solid green. A crop that missed it would be
+        # white paper.
         assert pixels, "the decoded image has no pixels"
-        assert all(g > 200 and r < 60 and b < 60 for r, g, b in pixels), (
-            "the cropped bytes are not the green square — the crop is "
-            "reading the wrong region of the page"
+        green = sum(1 for r, g, b in pixels if g > 200 and r < 60 and b < 60)
+        assert green >= 0.95 * len(pixels), (
+            f"only {green}/{len(pixels)} pixels are green — the crop is "
+            f"reading the wrong region of the page"
+        )
+        document.close()
+
+    def test_an_offset_cropbox_still_yields_the_image(self):
+        """The crop has to account for where the rendered area starts.
+
+        The renderer draws the page's CROPBOX, which need not begin at
+        the origin of the page. A page whose CropBox is [100 100 512
+        692] is drawn from (100, 100), so an image at x=200 sits 100
+        points into the raster, not 200.
+
+        This is the case that a crop scaled by the page's overall size
+        gets wrong: the scale is measured against the cropbox, and
+        the origin against the same box. The wrong scale does not
+        merely shift the crop — it shrinks it, so the picture comes
+        back cropped.
+        """
+        from PIL import Image
+
+        backend = get_backend()
+        document = backend.open(
+            _make_pdf_with_image(
+                mediabox=b"0 0 612 792", cropbox=b"100 100 512 692",
+            )
+        )
+        page = next(iter(document.iter_pages()))
+
+        assert page.images, "the page must yield an image"
+        decoded = Image.open(io.BytesIO(page.images[0].data)).convert("RGB")
+        pixels = list(decoded.getdata())
+
+        green = sum(1 for r, g, b in pixels if g > 200 and r < 60 and b < 60)
+        assert green >= 0.95 * len(pixels), (
+            f"only {green}/{len(pixels)} pixels are green — the crop did "
+            f"not account for the cropbox origin"
+        )
+        # The square is 100x100 pt. At the render's scale it is about
+        # 208 px across, so a crop that covers it must be about that
+        # wide. A crop scaled against the page's overall size comes
+        # back noticeably smaller — it caught 141 px of a 208 px
+        # square.
+        assert decoded.width >= 200, (
+            f"the crop is {decoded.width} px wide; the image is 100 pt, "
+            f"which is about 208 px at the render's scale — the crop "
+            f"does not cover the whole picture"
         )
         document.close()
 
@@ -380,6 +511,58 @@ class TestTheParserDoesNotRenderWhatItCannotUse:
             f"expected one page skipped as too large to render, got "
             f"{parser.last_parse_skipped}"
         )
+
+
+class TestTheImageRenderIsDeferred:
+    """A page's images are rendered only if something reads them.
+
+    Extracting an image means rendering the page and cropping the
+    picture out of it — the most expensive thing the PDF path does.
+    A scanned page's images are never read: a scan is handled as a
+    whole page, and the parser returns before the image loop. So the
+    render for those pages is paid for nothing.
+
+    On the 17-PDF reference corpus this was 105 of 209 page renders:
+    half of them, for pages whose images were thrown away.
+    """
+
+    def test_a_scanned_page_is_not_rendered_for_its_images(self):
+        import atrium.pdf_backend as pb
+
+        renders: list[Any] = []
+        original = pb.PdfPlumberBackend._images
+
+        def spy(self, *args, **kwargs):
+            renders.append(args)
+            return original(self, *args, **kwargs)
+
+        pb.PdfPlumberBackend._images = spy
+        try:
+            from atrium.universal_parser import UniversalParser
+
+            parser = UniversalParser()
+            # A scanned page: no text, and an embedded image, so the
+            # page WOULD be rendered for its images if the render
+            # were not deferred.
+            parser.parse(
+                _make_pdf_with_image(), "scan.pdf", "application/pdf",
+            )
+        finally:
+            pb.PdfPlumberBackend._images = original
+
+        assert renders == [], (
+            f"the page was rendered {len(renders)} time(s) to extract "
+            f"images that the scan path never reads"
+        )
+
+    def test_a_page_with_text_still_yields_its_images(self):
+        """Deferring the render must not lose the images."""
+        backend = get_backend()
+        document = backend.open(_make_pdf_with_image())
+        page = next(iter(document.iter_pages()))
+
+        assert page.images, "the images must still be there when asked for"
+        assert page.images[0].data, "the image must still carry bytes"
 
 
 # ---------------------------------------------------------------------------

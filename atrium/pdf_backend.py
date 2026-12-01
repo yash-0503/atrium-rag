@@ -169,6 +169,31 @@ COLUMN_MIN_CHARS = 20
 COLUMN_MAX_SPLITS = 3
 
 
+def _rendered_size(page: Any) -> tuple[float, float]:
+    """The size of the area a page render actually covers.
+
+    The renderer draws the page's CROPBOX, not its MediaBox. They are
+    usually the same, but they need not be: a PDF whose MediaBox is
+    612x792 and whose CropBox is 412x592 is rendered 412x592, and the
+    two differ by a third.
+
+    Sizing the clamp against the MediaBox would then be sizing it
+    against a region that is never drawn — and on a page with a small
+    CropBox inside a huge MediaBox, that would clamp the render to a
+    fraction of the resolution it needs.
+    """
+    cropbox = getattr(page, "cropbox", None)
+    if cropbox:
+        try:
+            return (
+                float(cropbox[2]) - float(cropbox[0]),
+                float(cropbox[3]) - float(cropbox[1]),
+            )
+        except (TypeError, ValueError, IndexError):
+            pass
+    return (float(page.width), float(page.height))
+
+
 def page_is_renderable(width_pt: float, height_pt: float) -> bool:
     """Whether a page of this size is worth rendering at all.
 
@@ -273,13 +298,33 @@ class PdfPage:
     height: float
     blocks: list[PdfBlock] = field(default_factory=list)
     tables: list[PdfTable] = field(default_factory=list)
-    images: list[PdfImage] = field(default_factory=list)
+    # The page's images, once they have been extracted. Read them
+    # through the `images` property, not this field.
+    _images: list[PdfImage] = field(default_factory=list)
+    # Extracts the page's images. Supplied by the backend, and called
+    # the first time the images are asked for.
+    #
+    # Extracting the images means rendering the page and cropping each
+    # one out of it — the most expensive thing the PDF path does. A
+    # scanned page's images are never read: the scan path returns
+    # before the image loop, because a scan is handled as a whole
+    # page. So the render is deferred until something asks, rather
+    # than paid for every page that happens to carry a picture.
+    _image_source: Optional[Any] = None
     # Set by the backend that produced the page, for diagnostics.
     backend: str = ""
     # Renders the page to PNG bytes at a given dpi. Supplied by the
     # backend, because rendering is the one primitive that needs the
     # library's own page object.
     renderer: Optional[Any] = None
+
+    @property
+    def images(self) -> list[PdfImage]:
+        """The page's embedded images, extracted on first access."""
+        if self._image_source is not None:
+            self._images = self._image_source()
+            self._image_source = None
+        return self._images
 
     @property
     def rect(self) -> _Rect:
@@ -468,6 +513,26 @@ class PyMuPdfBackend:
         except Exception:
             pass
 
+        rect = page.rect
+        return PdfPage(
+            number=number,
+            width=float(rect.width),
+            height=float(rect.height),
+            blocks=blocks,
+            tables=tables,
+            _image_source=lambda: self._images(page),
+            backend=self.name,
+            renderer=lambda dpi=150: self.render(page, dpi),
+        )
+
+    def _images(self, page: Any) -> list[PdfImage]:
+        """The images embedded on the page.
+
+        The raw stream is pulled out of the PDF rather than cropped
+        from a render — unlike the pdfplumber backend, which renders.
+        So this is cheap enough to be worth doing eagerly, but it is
+        done lazily anyway so the two backends behave the same way.
+        """
         images: list[PdfImage] = []
         try:
             for image in page.get_images(full=True):
@@ -489,18 +554,7 @@ class PyMuPdfBackend:
                     )
         except Exception:
             pass
-
-        rect = page.rect
-        return PdfPage(
-            number=number,
-            width=float(rect.width),
-            height=float(rect.height),
-            blocks=blocks,
-            tables=tables,
-            images=images,
-            backend=self.name,
-            renderer=lambda dpi=150: self.render(page, dpi),
-        )
+        return images
 
     def render(self, page: Any, dpi: int = 150) -> bytes:
         """Render a page to PNG bytes."""
@@ -590,14 +644,19 @@ class PdfPlumberBackend:
     def _page(self, page: Any, number: int) -> PdfPage:
         blocks = self._blocks(page)
         tables = self._tables(page)
-        images = self._images(page)
+        # The image BOXES are read here, while pdfplumber's cache for
+        # this page is still warm — so they cost nothing. The RENDER
+        # that turns them into bytes is deferred to the first access
+        # of `page.images`: a scanned page's images are never read, and
+        # rendering a page is the most expensive thing this path does.
+        entries = self._image_entries(page)
         return PdfPage(
             number=number,
             width=float(page.width),
             height=float(page.height),
             blocks=blocks,
             tables=tables,
-            images=images,
+            _image_source=lambda: self._images(page, entries),
             backend=self.name,
             renderer=lambda dpi=150: self.render(page, dpi),
         )
@@ -945,7 +1004,21 @@ class PdfPlumberBackend:
                 tables.append(PdfTable(bbox=tuple(table.bbox), rows=rows))
         return tables
 
-    def _images(self, page: Any) -> list[PdfImage]:
+    def _image_entries(self, page: Any) -> list[dict]:
+        """The page's image boxes, without rendering anything.
+
+        Reading them is cheap: pdfplumber has already parsed the page
+        for the blocks and the tables, so the objects are cached and
+        this costs nothing extra. It is the RENDER that costs — and
+        that is deferred, because a scanned page's images are never
+        read (the scan path returns before the image loop).
+        """
+        try:
+            return list(page.images or [])
+        except Exception:
+            return []
+
+    def _images(self, page: Any, entries: list[dict]) -> list[PdfImage]:
         """The images embedded on the page.
 
         The bytes are produced by rendering the page and cropping to
@@ -955,19 +1028,23 @@ class PdfPlumberBackend:
         always something the adapter can take.
         """
         images: list[PdfImage] = []
-        try:
-            entries = page.images or []
-        except Exception:
-            return []
         if not entries:
             return []
         # The whole page is rendered once and each image cropped out of
         # it. The resolution is clamped, so a page that declares a
         # huge MediaBox cannot turn one embedded image into a
         # 39-megapixel raster.
+        #
+        # The render does not need the page's parsed objects: it goes
+        # through PDFium, from the PDF's own stream. So it can happen
+        # after the backend has flushed the page's cache — which is
+        # what keeps a document costing one page of memory rather than
+        # one page per page that carries a picture.
         try:
-            resolution = render_scale(page.width, page.height, 150)
-            rendered = page.to_image(resolution=resolution).original
+            crop_w, crop_h = _rendered_size(page)
+            resolution = render_scale(crop_w, crop_h, 150)
+            page_image = page.to_image(resolution=resolution)
+            rendered = page_image.original
         except Exception:
             return []
         # The raster is measured in PIXELS; the image's box is given in
@@ -976,8 +1053,20 @@ class PdfPlumberBackend:
         # scale is not 1, on the wrong part by a factor of the
         # resolution. Every image extracted from a PDF was a rectangle
         # of blank paper.
-        scale_x = rendered.width / float(page.width) if page.width else 1.0
-        scale_y = rendered.height / float(page.height) if page.height else 1.0
+        #
+        # The conversion also has to account for where the rendered
+        # area STARTS. The renderer draws the page's CROPBOX, which
+        # need not begin at the origin of the page: a PDF with a
+        # CropBox of [100 100 512 692] is drawn from (100, 100), so
+        # an image at x=200 sits at (200 - 100) pixels-worth of points
+        # into the raster, not at 200.
+        #
+        # `PageImage.scale` and `PageImage.bbox` are pdfplumber's own
+        # projection — the same two values its `_reproject` uses — so
+        # the crop lands exactly where pdfplumber says the content is.
+        scale = page_image.scale
+        origin_x = float(page_image.bbox[0])
+        origin_y = float(page_image.bbox[1])
         for entry in entries:
             try:
                 x0 = float(entry.get("x0", 0))
@@ -989,8 +1078,10 @@ class PdfPlumberBackend:
             if x1 <= x0 or bottom <= top:
                 continue
             crop = rendered.crop((
-                int(x0 * scale_x), int(top * scale_y),
-                int(x1 * scale_x), int(bottom * scale_y),
+                int((x0 - origin_x) * scale),
+                int((top - origin_y) * scale),
+                int((x1 - origin_x) * scale),
+                int((bottom - origin_y) * scale),
             ))
             buffer = io.BytesIO()
             try:
@@ -1010,7 +1101,10 @@ class PdfPlumberBackend:
         """Render a page to PNG bytes."""
         # The resolution is reduced for a page big enough to need it,
         # so the raster cannot be sized by the page's declared size.
-        resolution = render_scale(page.width, page.height, dpi)
+        # The size that matters is the area actually drawn — the
+        # cropbox — not the mediabox.
+        crop_w, crop_h = _rendered_size(page)
+        resolution = render_scale(crop_w, crop_h, dpi)
         image = page.to_image(resolution=resolution).original
         buffer = io.BytesIO()
         image.save(buffer, format="PNG")
