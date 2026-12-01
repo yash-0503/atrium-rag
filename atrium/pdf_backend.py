@@ -71,6 +71,37 @@ BACKEND_ENV_VAR = "ATRIUM_PDF_BACKEND"
 # and is opt-in.
 DEFAULT_BACKEND = "pdfplumber"
 
+# -- Render limits ----------------------------------------------------------
+#
+# A page's raster is sized by its PHYSICAL dimensions, not by the file
+# that carried it: the render resolution is fixed, so a page 3000x3000
+# pt (41x41 in) renders to 6250x6250 px — about 39 megapixels, and
+# 524 MB of RSS on this host, for a file of 792 bytes. The upload
+# limit does not help: it bounds bytes, and the bytes described a page
+# of any size.
+#
+# So the resolution is reduced for a page big enough to need it, and
+# the rendered raster is capped at these bounds. 2500 px on the long
+# edge is below what OCR and the vision models can use anyway, and it
+# leaves every ordinary page (Letter, A4, A3) at the full 150 dpi.
+MAX_RENDER_EDGE_PX = 2500
+
+# The area bound that follows from the edge cap: the short edge is
+# never longer than the long one, so a square page at the cap is the
+# worst case. Derived rather than declared, so the two cannot drift
+# apart.
+MAX_RENDER_PIXELS = MAX_RENDER_EDGE_PX * MAX_RENDER_EDGE_PX
+
+# The page area, in square points, past which a page is not rendered
+# at all. A poster-sized page (a 41-inch engineering drawing, say)
+# downscaled to 2500 px is a blur: OCR returns noise, and the noise is
+# stored as document text. Those pages are counted as skipped instead
+# of being rendered into a guess.
+#
+# A0 paper — the largest size anyone prints on — is 8.0 M pt^2, so
+# this admits every real sheet and rejects only the pathological ones.
+MAX_PAGE_AREA_PT2 = 16_000_000
+
 # PyMuPDF's span flag bits, reproduced here so the backends agree on
 # what a flag means.
 FLAG_SUPERSCRIPT = 1
@@ -136,6 +167,38 @@ COLUMN_MIN_CHARS = 20
 
 # At most this many column splits per page.
 COLUMN_MAX_SPLITS = 3
+
+
+def page_is_renderable(width_pt: float, height_pt: float) -> bool:
+    """Whether a page of this size is worth rendering at all.
+
+    A page past `MAX_PAGE_AREA_PT2` is past the point where a
+    downscale is still legible: at the render cap it would be a blur,
+    and OCR of a blur is noise that would be stored as document text.
+    Such a page is counted as skipped instead.
+    """
+    return (width_pt * height_pt) <= MAX_PAGE_AREA_PT2
+
+
+def render_scale(width_pt: float, height_pt: float, dpi: float) -> float:
+    """The resolution to render a page at, given its physical size.
+
+    The requested `dpi` is honoured for an ordinary page. A page
+    bigger than the render cap is rendered at a lower resolution, so
+    the raster stays inside `MAX_RENDER_EDGE_PX` and
+    `MAX_RENDER_PIXELS` whatever the PDF declares.
+
+    The result is a fraction: the two backends take the resolution
+    differently (pdfplumber a float `resolution`, PyMuPDF a matrix),
+    and rounding it to an integer first would put a 125000 px edge
+    back within reach of the renderer.
+    """
+    longest = max(float(width_pt), float(height_pt))
+    if longest <= 0:
+        return float(dpi)
+    # The resolution at which the long edge lands on the cap.
+    capped = MAX_RENDER_EDGE_PX * 72.0 / longest
+    return min(float(dpi), capped)
 
 
 
@@ -441,7 +504,18 @@ class PyMuPdfBackend:
 
     def render(self, page: Any, dpi: int = 150) -> bytes:
         """Render a page to PNG bytes."""
-        pix = page.get_pixmap(dpi=dpi)
+        # The resolution is reduced for a page big enough to need it, so
+        # the raster cannot be sized by the page's declared size.
+        #
+        # The scale goes through a matrix rather than `dpi=`: PyMuPDF's
+        # dpi argument is an int, and rounding a fractional resolution
+        # to one would put a 125000 px edge back within reach of the
+        # renderer.
+        import fitz
+
+        rect = page.rect
+        scale = render_scale(rect.width, rect.height, dpi)
+        pix = page.get_pixmap(matrix=fitz.Matrix(scale / 72.0, scale / 72.0))
         return pix.tobytes("png")
 
 
@@ -887,10 +961,23 @@ class PdfPlumberBackend:
             return []
         if not entries:
             return []
+        # The whole page is rendered once and each image cropped out of
+        # it. The resolution is clamped, so a page that declares a
+        # huge MediaBox cannot turn one embedded image into a
+        # 39-megapixel raster.
         try:
-            rendered = page.to_image(resolution=150).original
+            resolution = render_scale(page.width, page.height, 150)
+            rendered = page.to_image(resolution=resolution).original
         except Exception:
             return []
+        # The raster is measured in PIXELS; the image's box is given in
+        # POINTS. Cropping with the point coordinates as if they were
+        # pixels landed on the wrong part of the page — and since the
+        # scale is not 1, on the wrong part by a factor of the
+        # resolution. Every image extracted from a PDF was a rectangle
+        # of blank paper.
+        scale_x = rendered.width / float(page.width) if page.width else 1.0
+        scale_y = rendered.height / float(page.height) if page.height else 1.0
         for entry in entries:
             try:
                 x0 = float(entry.get("x0", 0))
@@ -901,9 +988,10 @@ class PdfPlumberBackend:
                 continue
             if x1 <= x0 or bottom <= top:
                 continue
-            crop = rendered.crop(
-                (int(x0), int(top), int(x1), int(bottom))
-            )
+            crop = rendered.crop((
+                int(x0 * scale_x), int(top * scale_y),
+                int(x1 * scale_x), int(bottom * scale_y),
+            ))
             buffer = io.BytesIO()
             try:
                 crop.save(buffer, format="PNG")
@@ -920,7 +1008,10 @@ class PdfPlumberBackend:
 
     def render(self, page: Any, dpi: int = 150) -> bytes:
         """Render a page to PNG bytes."""
-        image = page.to_image(resolution=dpi).original
+        # The resolution is reduced for a page big enough to need it,
+        # so the raster cannot be sized by the page's declared size.
+        resolution = render_scale(page.width, page.height, dpi)
+        image = page.to_image(resolution=resolution).original
         buffer = io.BytesIO()
         image.save(buffer, format="PNG")
         return buffer.getvalue()
