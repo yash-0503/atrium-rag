@@ -65,7 +65,7 @@ from dataclasses import dataclass, field
 from typing import Optional, Protocol
 
 from .config import env_float, env_int
-from .pdf_backend import FLAG_BOLD
+from .pdf_backend import FLAG_BOLD, page_is_renderable
 
 # Pillow is imported lazily, inside the function that needs it.
 #
@@ -225,6 +225,7 @@ CAPTIONABLE_IMAGE_MIMES = {"image/png", "image/jpeg", "image/jpg", "image/gif", 
 PAGE_LEVEL_SKIP_REASONS = frozenset({
     "no_vision_or_ocr_adapter",
     "ocr_returned_no_text",
+    "page_too_large_to_render",
 })
 
 # Spreadsheet-style tables (XLSX, XLS, CSV, ODS) with more than this many
@@ -783,6 +784,23 @@ class UniversalParser:
             element = ParsedElement(type="image_caption", text="[Scanned page \u2014 pending vision]",
                                      page=page_num)
             raw_elements.append(element)
+            if not page_is_renderable(page.width, page.height):
+                # A page this large is past the point where a render
+                # is legible: downscaled to the cap it is a blur, and
+                # OCR of a blur is noise that would be stored as
+                # document text. Count it as unreadable instead of
+                # shipping a guess.
+                element.text = ""
+                element.skipped_reason = "page_too_large_to_render"
+                return carry_paragraph
+            if self.ocr is None and self.vision is None:
+                # Nothing can read the render, so do not make it. On
+                # a large page the render is the most expensive thing
+                # the parse does, and here its bytes would be
+                # rendered only to be thrown away.
+                element.text = ""
+                element.skipped_reason = "no_vision_or_ocr_adapter"
+                return carry_paragraph
             png_bytes = page.render_png(150)
             # OCR first. OCRing a 150-dpi page render is exact and
             # takes under a second; a vision call for the same page
