@@ -445,29 +445,52 @@ class TestQdrantHitToDictEdges:
 class TestQdrantSchemaVersionEdges:
     def test_schema_version_zero_on_empty_collection(self):
         adapter, client = _make_qdrant_adapter()
-        client.count.return_value = MagicMock(count=0)
+        client.scroll.return_value = ([], None)
         assert adapter.collection_schema_version() == 0
 
     def test_schema_version_one_when_v1_points_present(self):
         adapter, client = _make_qdrant_adapter()
-        client.count.return_value = MagicMock(count=1)
+        client.scroll.return_value = ([MagicMock()], None)
         assert adapter.collection_schema_version() == 1
 
     def test_schema_version_zero_when_count_raises(self):
         adapter, client = _make_qdrant_adapter()
-        client.count.side_effect = RuntimeError("collection not found")
+        client.scroll.side_effect = RuntimeError("collection not found")
         assert adapter.collection_schema_version() == 0
 
-    def test_schema_version_passes_range_filter_to_count(self):
+    def test_schema_version_scrolls_for_one_match_rather_than_counting(self):
+        """The probe asks "does any v1 point exist", not "how many".
+
+        A filtered `count` walks every matching point, which is a
+        collection scan on every search. The scroll stops at the
+        first match, so the cost does not grow with the corpus.
+        """
         adapter, client = _make_qdrant_adapter()
-        client.count.return_value = MagicMock(count=0)
+        client.scroll.return_value = ([], None)
         adapter.collection_schema_version()
-        kwargs = client.count.call_args.kwargs
+        kwargs = client.scroll.call_args.kwargs
         assert kwargs["collection_name"] == "documents"
-        # count_filter.must[0] should reference schema_version with Range(gte=1)
-        cf = kwargs["count_filter"]
+        assert kwargs["limit"] == 1
+        # scroll_filter.must[0] should reference schema_version with Range(gte=1)
+        cf = kwargs["scroll_filter"]
         keys = [c.key for c in cf.must]
         assert "schema_version" in keys
+
+    def test_ensure_collection_indexes_the_schema_version_field(self):
+        """The payload index is what makes the probe a seek.
+
+        Without it Qdrant scans the whole collection to answer the
+        probe — measured at 264 ms for 500k points.
+        """
+        adapter, client = _make_qdrant_adapter()
+        client.collection_exists.return_value = True
+        client.get_collection.return_value = MagicMock(
+            config=MagicMock(params=MagicMock(vectors=MagicMock(size=4)))
+        )
+        adapter.ensure_collection("documents", 4)
+        kwargs = client.create_payload_index.call_args.kwargs
+        assert kwargs["collection_name"] == "documents"
+        assert kwargs["field_name"] == "schema_version"
 
 
 # ---------------------------------------------------------------------------
@@ -698,7 +721,7 @@ class TestPgVectorSchemaVersionEdges:
 
     def test_schema_version_one_when_v1_rows_present(self):
         adapter, _pool, _conn, cursor = _make_pg_adapter()
-        cursor.fetchone.return_value = (3,)
+        cursor.fetchone.return_value = (1,)
         assert adapter.collection_schema_version() == 1
 
     def test_schema_version_zero_on_exception(self):
@@ -706,13 +729,34 @@ class TestPgVectorSchemaVersionEdges:
         cursor.execute.side_effect = RuntimeError("table missing")
         assert adapter.collection_schema_version() == 0
 
-    def test_schema_version_sql_filters_by_schema_version_at_least_one(self):
+    def test_schema_version_reads_the_indexed_expression(self):
+        """The probe reads the payload's schema version through the
+        expression the index is built on.
+
+        The two must be the same expression, or Postgres scans the
+        table instead of seeking the index.
+        """
         adapter, _pool, _conn, cursor = _make_pg_adapter()
         cursor.fetchone.return_value = (0,)
         adapter.collection_schema_version()
         sql = cursor.execute.call_args.args[0]
-        assert "(payload->>'schema_version')::int >= 1" in sql
+        assert "payload->>'schema_version'" in sql
         assert "FROM chunks" in sql
+
+    def test_schema_version_tolerates_a_non_numeric_schema_version(self):
+        """A row whose schema_version is not a number must not fail
+        the probe.
+
+        The bare `::int` cast raises on such a row, and the caller
+        reads a failed probe as "this corpus has no v1 chunks" — so
+        one bad row silently downgraded the whole corpus to flat
+        retrieval. The guarded expression skips it.
+        """
+        adapter, _pool, _conn, cursor = _make_pg_adapter()
+        cursor.fetchone.return_value = (None,)
+        assert adapter.collection_schema_version() == 0
+        sql = cursor.execute.call_args.args[0]
+        assert "~ '^[0-9]+$'" in sql
 
 
 # ---------------------------------------------------------------------------
