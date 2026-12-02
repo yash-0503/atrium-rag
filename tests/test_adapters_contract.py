@@ -44,10 +44,10 @@ def _resp(points):
 
 class TestQdrantSchemaVersionContract:
     def test_returns_zero_when_no_v1_points(self):
-        # Mock client.count returning 0 → schema_version=0
+        # The scroll returns no matching point → schema_version=0
         with patch("atrium.adapters.QdrantClient") as mock_client_cls:
             mock_client = MagicMock()
-            mock_client.count.return_value = MagicMock(count=0)
+            mock_client.scroll.return_value = ([], None)
             mock_client_cls.return_value = mock_client
             from atrium.adapters import QdrantAdapter
             adapter = QdrantAdapter(host="stub", port=6333)
@@ -56,7 +56,7 @@ class TestQdrantSchemaVersionContract:
     def test_returns_one_when_v1_points_exist(self):
         with patch("atrium.adapters.QdrantClient") as mock_client_cls:
             mock_client = MagicMock()
-            mock_client.count.return_value = MagicMock(count=42)
+            mock_client.scroll.return_value = ([MagicMock()], None)
             mock_client_cls.return_value = mock_client
             from atrium.adapters import QdrantAdapter
             adapter = QdrantAdapter(host="stub", port=6333)
@@ -66,7 +66,7 @@ class TestQdrantSchemaVersionContract:
         # Empty/missing collection surfaces as v0 (legacy default).
         with patch("atrium.adapters.QdrantClient") as mock_client_cls:
             mock_client = MagicMock()
-            mock_client.count.side_effect = Exception("not found")
+            mock_client.scroll.side_effect = Exception("not found")
             mock_client_cls.return_value = mock_client
             from atrium.adapters import QdrantAdapter
             adapter = QdrantAdapter(host="stub", port=6333)
@@ -517,31 +517,31 @@ class TestReingestionSchemaVersionUpdates:
     so collection_schema_version reflects the new state."""
 
     def test_v0_to_v1_reingestion_flips_schema_version(self):
-        # Simulate the schema_version change after re-ingest: a count
-        # of schema_version>=1 points that was 0 (v0) is now 1 (v1).
+        # Simulate the schema_version change after re-ingest: no
+        # matching point (v0 legacy), then one v1 point exists.
         with patch("atrium.adapters.QdrantClient") as mock_client_cls:
             mock_client = MagicMock()
-            # First call: count=0 (v0 legacy)
-            mock_client.count.return_value = MagicMock(count=0)
+            # First call: no v1 point (v0 legacy)
+            mock_client.scroll.return_value = ([], None)
             mock_client_cls.return_value = mock_client
             from atrium.adapters import QdrantAdapter
             adapter = QdrantAdapter(host="stub", port=6333)
             assert adapter.collection_schema_version() == 0
             # Simulate re-ingest: 1 v1 point now exists
-            mock_client.count.return_value = MagicMock(count=1)
+            mock_client.scroll.return_value = ([MagicMock()], None)
             assert adapter.collection_schema_version() == 1
 
     def test_v1_to_v0_reingestion_flips_schema_version_back(self):
-        # Reverse direction. Mixed state is treated as v1 (the
-        # count_v1 > 0 wins), so flipping back requires the v1
-        # points to be cleaned up (which delete_stale_chunks handles).
+        # Reverse direction. Mixed state is treated as v1 (a v1 point
+        # wins), so flipping back requires the v1 points to be cleaned
+        # up (which delete_stale_chunks handles).
         with patch("atrium.adapters.QdrantClient") as mock_client_cls:
             mock_client = MagicMock()
-            mock_client.count.return_value = MagicMock(count=5)
+            mock_client.scroll.return_value = ([MagicMock()], None)
             mock_client_cls.return_value = mock_client
             from atrium.adapters import QdrantAdapter
             adapter = QdrantAdapter(host="stub", port=6333)
             assert adapter.collection_schema_version() == 1
-            # Re-ingest removed all v1 points: count=0
-            mock_client.count.return_value = MagicMock(count=0)
+            # Re-ingest removed all v1 points: no match
+            mock_client.scroll.return_value = ([], None)
             assert adapter.collection_schema_version() == 0

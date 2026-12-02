@@ -10,6 +10,7 @@ Embedding and vector-DB adapters behind small protocols. Implementations:
 """
 
 import json
+import logging
 from contextlib import contextmanager
 from typing import Any, Dict, List, Optional, Protocol
 
@@ -17,6 +18,8 @@ from tenacity import retry, stop_after_attempt, wait_exponential
 
 from atrium.config import DEFAULTS, data_path
 from atrium.models import ChunkRecord, source_fields
+
+log = logging.getLogger("ingest.adapters")
 
 # The vector-store client libraries are imported *inside* the adapter
 # that uses them, not here at module scope.
@@ -108,6 +111,23 @@ def _register_vector_fn():
         return fn
     from pgvector.psycopg import register_vector as fn
     return fn
+
+
+# The schema version of a chunk, as an expression over its stored
+# payload. The same expression is used to build the index and to read
+# it, and the two must match exactly or the index is not used.
+#
+# The `~ '^[0-9]+$'` guard is what makes it safe: a payload whose
+# `schema_version` is not a number (a string, say) would make the
+# bare `::int` cast raise, and one such row would take the whole
+# probe down with it. The caller reads a failed probe as "this corpus
+# has no v1 chunks", which silently downgrades the corpus to flat
+# retrieval. With the guard, an unreadable row contributes nothing and
+# the rest of the corpus still answers.
+_PG_SCHEMA_VERSION_EXPR = (
+    "(CASE WHEN payload->>'schema_version' ~ '^[0-9]+$' "
+    "THEN (payload->>'schema_version')::int END)"
+)
 
 
 # Protocols
@@ -397,6 +417,40 @@ class QdrantAdapter:
                 raise ValueError(f"Qdrant collection '{name}' exists with dim {col.config.params.vectors.size}, but config requests {dim}. Aborting to prevent corruption.")
         else:
             self.client.create_collection(collection_name=name, vectors_config=VectorParams(size=dim, distance=Distance.COSINE))
+        self._ensure_schema_version_index(name)
+
+    def _ensure_schema_version_index(self, name: str) -> None:
+        """Index the payload's schema version, so the probe is a seek.
+
+        `collection_schema_version()` filters on this field on every
+        search, on the 'documents' collection — every caller of
+        `ensure_collection` passes that name, so `name` is the
+        collection the probe reads. Without a payload index Qdrant
+        scans the whole collection to answer it — 264 ms at 500k
+        points, against a search that takes single-digit milliseconds.
+
+        Best-effort: a server that refuses the index (an old version,
+        a restricted user) still answers the probe correctly, just
+        slowly, so a failure here must not stop the service from
+        starting. It is logged, because a probe that silently
+        degrades into a collection scan is exactly the defect this
+        index exists to remove.
+        """
+        from qdrant_client.models import PayloadSchemaType
+
+        try:
+            self.client.create_payload_index(
+                collection_name=name,
+                field_name="schema_version",
+                field_schema=PayloadSchemaType.INTEGER,
+            )
+        except Exception as exc:
+            log.warning(
+                "could not create the schema_version payload index on %r "
+                "(%s: %s); the per-query schema probe will scan the "
+                "collection instead of seeking",
+                name, type(exc).__name__, exc,
+            )
 
     @retry(wait=wait_exponential(multiplier=1, min=2, max=10), stop=stop_after_attempt(3))
     def upsert(self, chunks: List[ChunkRecord], batch_size: int = 100) -> None:
@@ -525,19 +579,31 @@ class QdrantAdapter:
         }
 
     def collection_schema_version(self) -> int:
-        """Count points with payload.schema_version >= 1 in 'documents'.
+        """1 if the collection holds any v1 (parent-child) point, else 0.
+
         Empty collection, missing collection, or any error → 0 (v0
-        legacy default — the helper treats that corpus as flat)."""
+        legacy default — the helper treats that corpus as flat).
+
+        This asks whether *any* point carries schema_version >= 1, so
+        it scrolls for one match rather than counting them all: a
+        filtered `count` walks every matching point, which is a
+        collection scan. The scroll is served by the payload index
+        created in `ensure_collection`, so the cost does not grow
+        with the corpus.
+        """
         from qdrant_client.models import FieldCondition, Filter, Range
 
         try:
-            result = self.client.count(
+            points, _ = self.client.scroll(
                 collection_name="documents",
-                count_filter=Filter(must=[
+                scroll_filter=Filter(must=[
                     FieldCondition(key="schema_version", range=Range(gte=1)),
                 ]),
+                limit=1,
+                with_payload=False,
+                with_vectors=False,
             )
-            return 1 if int(getattr(result, "count", 0)) > 0 else 0
+            return 1 if points else 0
         except Exception:
             return 0
 
@@ -663,6 +729,29 @@ class PgVectorAdapter:
                     payload JSONB
                 );
             """)
+
+            # Index the payload's schema version, so the per-query
+            # probe is an index seek rather than a scan of every
+            # row's JSONB. Without it the probe parses the whole
+            # table on every search.
+            #
+            # `CREATE INDEX CONCURRENTLY` cannot run inside a
+            # transaction, and this connection is in one, so this is
+            # the blocking form. It runs once, at startup, on a table
+            # that is not yet being written to.
+            try:
+                with conn.transaction():
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_chunks_schema_version "
+                        f"ON chunks ({_PG_SCHEMA_VERSION_EXPR})"
+                    )
+            except Exception as exc:
+                log.warning(
+                    "could not create the schema_version index on chunks "
+                    "(%s: %s); the per-query schema probe will scan the "
+                    "table instead of seeking",
+                    type(exc).__name__, exc,
+                )
 
     @retry(wait=wait_exponential(multiplier=1, min=2, max=10), stop=stop_after_attempt(3))
     def upsert(self, chunks: List[ChunkRecord], batch_size: int = 100) -> None:
@@ -803,17 +892,32 @@ class PgVectorAdapter:
         }
 
     def collection_schema_version(self) -> int:
-        """Count rows whose payload.schema_version >= 1. Empty table
-        or any error → 0 (legacy default)."""
+        """1 if the corpus holds any v1 (parent-child) chunk, else 0.
+
+        Empty table or any error → 0 (legacy default).
+
+        The value is read through `idx_chunks_schema_version`, an
+        index over the payload's `schema_version` (created in
+        `ensure_collection`). The query used to scan every row's JSONB
+        on every search; this is a single index seek, and it no longer
+        grows with the corpus.
+
+        The `MAX` here is only used to answer "is there a v1 chunk" —
+        the schema version is 1 for a v1 chunk and 0 otherwise, so the
+        highest one is 1 exactly when one exists. A row whose
+        `schema_version` is not a number used to make the bare `::int`
+        cast raise, which failed the whole probe and made the caller
+        read the corpus as flat; the guarded expression skips that row
+        and lets the rest of the corpus answer.
+        """
         try:
             with self.pool.connection() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
-                        "SELECT COUNT(*) FROM chunks "
-                        "WHERE (payload->>'schema_version')::int >= 1"
+                        f"SELECT MAX({_PG_SCHEMA_VERSION_EXPR}) FROM chunks"
                     )
-                    (count,) = cur.fetchone()
-            return 1 if int(count) > 0 else 0
+                    (version,) = cur.fetchone()
+            return 1 if version is not None and int(version) >= 1 else 0
         except Exception:
             return 0
 

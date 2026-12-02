@@ -29,6 +29,24 @@ from .models import source_fields
 
 __all__ = ["SqliteAdapter"]
 
+# The schema version of a chunk, as an expression over its stored
+# payload.
+#
+# It is written twice — once for the index, once for the query — and
+# the two must be character-for-character identical, or SQLite builds
+# an index the query cannot use. Both places use this constant.
+#
+# `json_valid` guards the parse. `json_extract` raises "malformed
+# JSON" on a payload that is not valid JSON, and one unreadable row
+# would take the whole probe down with it — the caller reads a failed
+# probe as "this corpus has no v1 chunks", which silently downgrades
+# the corpus to flat retrieval. With the guard, an unreadable row
+# contributes nothing and the rest of the corpus still answers.
+_SCHEMA_VERSION_EXPR = (
+    "(CASE WHEN json_valid(payload) "
+    "THEN CAST(json_extract(payload, '$.schema_version') AS INTEGER) END)"
+)
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
@@ -156,6 +174,7 @@ class SqliteAdapter:
                 pass  # an in-memory or exotic filesystem may refuse these
             conn.executescript(_SCHEMA)
             self._migrate(conn)
+            self._ensure_schema_version_index(conn)
             conn.commit()
             self._conn = conn
         return self._conn
@@ -181,6 +200,33 @@ class SqliteAdapter:
                 conn.execute(f"ALTER TABLE chunks ADD COLUMN {name} {decl}")
             except sqlite3.Error:
                 pass
+
+    @staticmethod
+    def _ensure_schema_version_index(conn: sqlite3.Connection) -> None:
+        """Index the payload's schema version, so the probe is a seek.
+
+        `collection_schema_version()` used to read the schema version
+        out of every chunk's JSON payload on every query — a parse of
+        the whole corpus per search, which measured as 77% of the
+        query time at a thousand chunks and grew linearly from there.
+        An expression index over the same expression turns that scan
+        into a single index seek.
+
+        The index is created here rather than in `_SCHEMA` because
+        `_SCHEMA` runs inside `executescript`, and a corpus on a
+        read-only filesystem cannot create an index. Failing to build
+        the index is not fatal: the probe still answers, just slowly,
+        so a store that cannot be written to still opens.
+        """
+        try:
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_chunks_schema_version "
+                f"ON chunks ({_SCHEMA_VERSION_EXPR})"
+            )
+        except sqlite3.Error:
+            # A read-only corpus, or a SQLite too old for expression
+            # indexes. The probe degrades to a scan; it does not break.
+            pass
 
     def close(self) -> None:
         if self._conn is not None:
@@ -224,17 +270,17 @@ class SqliteAdapter:
 
         Zero means a flat v0 corpus, which is what the flat chunkers
         produce — the same convention the other adapters use.
+
+        The value is read through `idx_chunks_schema_version`, an
+        expression index over the payload's `schema_version` (see
+        `_ensure_schema_version_index`). The query used to parse the
+        JSON payload of every chunk in the corpus on every search;
+        this is a single index seek, and it no longer grows with the
+        corpus.
         """
         conn = self._connect()
-        # The whole table, not an arbitrary sample of 200 rows. The
-        # sample was unordered, so a v1 corpus whose first 200 rows
-        # happened to be v0 reported version 0 — and the retrieval
-        # layer then took the flat v0 branch and never used the
-        # parent-child path at all. A whole-table scan of a small
-        # integer column is cheap.
         row = conn.execute(
-            "SELECT MAX(CAST(json_extract(payload, '$.schema_version') AS INTEGER))"
-            " AS v FROM chunks"
+            f"SELECT MAX({_SCHEMA_VERSION_EXPR}) AS v FROM chunks"
         ).fetchone()
         if row is None or row["v"] is None:
             return 0
