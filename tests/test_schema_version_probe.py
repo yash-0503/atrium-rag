@@ -454,8 +454,10 @@ class TestPgVectorProbe:
         conn.execute.return_value.fetchone.return_value = None
         adapter.ensure_collection("documents", 4)
         statements = [
+        from unittest.mock import call
+
+        statements = [
             call.args[0] for call in conn.execute.call_args_list
-            if call.args and isinstance(call.args[0], str)
         ]
         index_ddl = next(
             s for s in statements
