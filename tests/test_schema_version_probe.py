@@ -438,6 +438,25 @@ class TestPgVectorProbe:
         assert any("CREATE INDEX IF NOT EXISTS idx_chunks_schema_version" in s
                    for s in statements)
 
+    def test_ensure_collection_continues_when_index_creation_fails(self, caplog):
+        from unittest.mock import MagicMock
+
+        adapter = self._adapter(MagicMock())
+        conn = adapter.pool.connection.return_value.__enter__.return_value
+        conn.execute.return_value.fetchone.return_value = None
+
+        def execute(statement, *args, **kwargs):
+            if "CREATE INDEX IF NOT EXISTS idx_chunks_schema_version" in statement:
+                raise RuntimeError("permission denied")
+            return conn.execute.return_value
+
+        conn.execute.side_effect = execute
+        with caplog.at_level("WARNING", logger="ingest.adapters"):
+            adapter.ensure_collection("documents", 4)
+
+        assert conn.transaction.called
+        assert any("schema_version index" in record.message for record in caplog.records)
+
     def test_the_index_ddl_is_accepted_by_postgres(self):
         """The expression index needs its own parentheses.
 

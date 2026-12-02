@@ -739,10 +739,19 @@ class PgVectorAdapter:
             # transaction, and this connection is in one, so this is
             # the blocking form. It runs once, at startup, on a table
             # that is not yet being written to.
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_chunks_schema_version "
-                f"ON chunks ({_PG_SCHEMA_VERSION_EXPR})"
-            )
+            try:
+                with conn.transaction():
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_chunks_schema_version "
+                        f"ON chunks ({_PG_SCHEMA_VERSION_EXPR})"
+                    )
+            except Exception as exc:
+                log.warning(
+                    "could not create the schema_version index on chunks "
+                    "(%s: %s); the per-query schema probe will scan the "
+                    "table instead of seeking",
+                    type(exc).__name__, exc,
+                )
 
     @retry(wait=wait_exponential(multiplier=1, min=2, max=10), stop=stop_after_attempt(3))
     def upsert(self, chunks: List[ChunkRecord], batch_size: int = 100) -> None:
