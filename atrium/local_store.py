@@ -145,39 +145,77 @@ class SqliteAdapter:
         # in the database and every write bumps it, so the reader can
         # see writes it did not make.
         self._corpus_cache_version: Optional[int] = None
-        self._conn: Optional[sqlite3.Connection] = None
+        # One connection per thread, not one per store.
+        #
+        # A single shared connection let a reader join the writer's
+        # open transaction: the API ingests in-process, so a `/search`
+        # landing inside an ingest's `replace_chunks` read the rows
+        # that ingest had not committed yet — and served them even if
+        # the ingest then rolled back. Separate connections cannot
+        # share a transaction; in WAL mode a reader sees the last
+        # committed state and nothing else.
+        self._conns: Dict[int, sqlite3.Connection] = {}
+        self._conns_lock = threading.Lock()
+        # The tables and indexes are created once per store, not once
+        # per connection: the DDL is idempotent, and running it from
+        # every thread would have them all contend for the write lock
+        # at startup.
+        self._schema_ready = False
+        self._schema_lock = threading.Lock()
 
     # -- connection -----------------------------------------------------
 
+    @property
+    def _conn(self) -> Optional[sqlite3.Connection]:
+        """This thread's connection, if it has one."""
+        with self._conns_lock:
+            return self._conns.get(threading.get_ident())
+
     def _connect(self) -> sqlite3.Connection:
-        if self._conn is None:
-            db_path = Path(self.path).expanduser()
-            if db_path.parent and str(db_path.parent) not in ("", "."):
-                db_path.parent.mkdir(parents=True, exist_ok=True)
-            # busy_timeout: how long a blocked write waits for the lock
-            # before giving up. The stdlib default is 5 s, which is
-            # short enough that two overlapping ingests fail outright.
-            conn = sqlite3.connect(
-                str(db_path), check_same_thread=False, timeout=30.0,
-            )
-            conn.row_factory = sqlite3.Row
-            # WAL: readers do not block the writer and the writer does
-            # not block readers. The rollback journal made a reader wait
-            # out the writer's EXCLUSIVE window at commit — measured at
-            # 2.2 s for an 8,000-row write against a 35 ms median.
-            # `job_store.py` has used WAL all along; the vector store
-            # did not.
-            try:
-                conn.execute("PRAGMA journal_mode=WAL")
-                conn.execute("PRAGMA synchronous=NORMAL")
-            except sqlite3.Error:
-                pass  # an in-memory or exotic filesystem may refuse these
+        ident = threading.get_ident()
+        with self._conns_lock:
+            conn = self._conns.get(ident)
+        if conn is not None:
+            return conn
+
+        db_path = Path(self.path).expanduser()
+        if db_path.parent and str(db_path.parent) not in ("", "."):
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+        # busy_timeout: how long a blocked write waits for the lock
+        # before giving up. The stdlib default is 5 s, which is
+        # short enough that two overlapping ingests fail outright.
+        conn = sqlite3.connect(
+            str(db_path), check_same_thread=False, timeout=30.0,
+        )
+        conn.row_factory = sqlite3.Row
+        # WAL: readers do not block the writer and the writer does
+        # not block readers. The rollback journal made a reader wait
+        # out the writer's EXCLUSIVE window at commit — measured at
+        # 2.2 s for an 8,000-row write against a 35 ms median.
+        # `job_store.py` has used WAL all along; the vector store
+        # did not.
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+        except sqlite3.Error:
+            pass  # an in-memory or exotic filesystem may refuse these
+        self._ensure_schema(conn)
+        with self._conns_lock:
+            self._conns[ident] = conn
+        return conn
+
+    def _ensure_schema(self, conn: sqlite3.Connection) -> None:
+        """Create the tables and indexes, once per store."""
+        if self._schema_ready:
+            return
+        with self._schema_lock:
+            if self._schema_ready:
+                return
             conn.executescript(_SCHEMA)
             self._migrate(conn)
             self._ensure_schema_version_index(conn)
             conn.commit()
-            self._conn = conn
-        return self._conn
+            self._schema_ready = True
 
     @staticmethod
     def _migrate(conn: sqlite3.Connection) -> None:
@@ -229,9 +267,20 @@ class SqliteAdapter:
             pass
 
     def close(self) -> None:
-        if self._conn is not None:
-            self._conn.close()
-            self._conn = None
+        """Close every connection this store has opened.
+
+        There is one per thread, so closing only the current thread's
+        would leave the rest open — a file descriptor each, and a
+        reader still able to see a transaction it should not.
+        """
+        with self._conns_lock:
+            conns = list(self._conns.values())
+            self._conns.clear()
+        for conn in conns:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass  # already closed, or never really opened
 
     # -- collection -----------------------------------------------------
 

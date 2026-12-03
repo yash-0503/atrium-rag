@@ -469,7 +469,6 @@ class TestPgVectorProbe:
         conn = adapter.pool.connection.return_value.__enter__.return_value
         conn.execute.return_value.fetchone.return_value = None
         adapter.ensure_collection("documents", 4)
-        from unittest.mock import call
 
         statements = [
             call.args[0] for call in conn.execute.call_args_list
