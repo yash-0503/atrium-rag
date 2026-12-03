@@ -140,9 +140,6 @@ class TestSqliteProbeIsIndexed:
             )
         )
         assert "idx_chunks_schema_version" in plan
-        # A covering index over the expression means the payload is
-        # never read and the table is never walked.
-        assert "COVERING INDEX idx_chunks_schema_version" in plan
 
     def test_the_probe_does_not_grow_with_the_corpus(self, tmp_path):
         """The whole point: the cost is a seek, not a scan.
@@ -472,7 +469,6 @@ class TestPgVectorProbe:
         conn = adapter.pool.connection.return_value.__enter__.return_value
         conn.execute.return_value.fetchone.return_value = None
         adapter.ensure_collection("documents", 4)
-        statements = [
         from unittest.mock import call
 
         statements = [

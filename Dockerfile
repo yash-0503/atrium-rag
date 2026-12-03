@@ -54,7 +54,15 @@ USER atrium
 
 # The job queue lives here. Mount a volume to keep job history across
 # container restarts, and to share the queue with a worker container.
+#
+# `ATRIUM_DATA_DIR` puts the *corpus* here too. It used to be unset,
+# so the local store resolved `atrium_local.db` against the working
+# directory (/app) — the container's own writable layer. The queue was
+# shared and the corpus was not: the API ingested into one copy and
+# the worker into another, silently. The corpus must be on the same
+# volume as the queue for the same reason.
 ENV JOB_DB_PATH=/data/jobs.db \
+    ATRIUM_DATA_DIR=/data \
     OLLAMA_BASE_URL=http://host.docker.internal:11434 \
     QDRANT_HOST=qdrant
 
